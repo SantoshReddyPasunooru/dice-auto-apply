@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import re
 import sys
 import time
@@ -284,11 +285,23 @@ async def _wd_my_information(page: Page, profile: dict, email: str, resume: Opti
     _log.var("state", loc.split(",")[1].strip() if "," in loc else ""); not ("," in loc) and _log.null("state", reason="no state parsed from location")
     _log.var("country", country)
 
-    for country_aid in ("country", "addressCountry"):
-        if await _wd_dropdown(page, country_aid, country):
-            print(f"          [Info] Country: {country}", flush=True)
-            await asyncio.sleep(0.5)
-            break
+    # Country often defaults correctly already (e.g. "United States of America").
+    # Skip re-selecting it — the dropdown's substring matching can accidentally
+    # grab the Country Phone Code field's "United States of America (+1)" option
+    # instead, corrupting the address Country value.
+    try:
+        country_container = page.locator("[data-automation-id='formField-country']").first
+        country_text = (await country_container.inner_text()).strip().lower() if await country_container.count() > 0 else ""
+    except Exception:
+        country_text = ""
+    if "united states" not in country_text and country.lower() not in country_text:
+        for country_aid in ("country", "addressCountry"):
+            if await _wd_dropdown(page, country_aid, country):
+                print(f"          [Info] Country: {country}", flush=True)
+                await asyncio.sleep(0.5)
+                break
+    else:
+        print(f"          [Info] Country already set correctly: {country_text!r} — skipping", flush=True)
 
     field_map = [
         ("legalName--firstName",  first),
@@ -314,15 +327,56 @@ async def _wd_my_information(page: Page, profile: dict, email: str, resume: Opti
             if aid == "legalName--lastName":
                 filled.add("lastName")
 
-    # "Have you been employed here before?" → No
+    # Phone Device Type — required dropdown, defaults to Mobile
+    for aid in ("phoneType", "phoneDeviceType"):
+        if await _wd_dropdown(page, aid, "Mobile"):
+            print(f"          [Info] Phone Device Type: Mobile", flush=True)
+            break
+
+    # "Have you been employed here before?" → No (aid-based, works for most tenants)
+    _prev_worker_answered = False
     try:
         no_radio = page.locator(
             "[data-automation-id='formField-candidateIsPreviousWorker'] input[value='false']"
         ).first
-        if await no_radio.count() > 0 and not await no_radio.is_checked():
-            await no_radio.click()
+        if await no_radio.count() > 0:
+            if not await no_radio.is_checked():
+                await no_radio.click()
+            _prev_worker_answered = True
+            print(f"          [Info] Previously-employed-here question: No (via candidateIsPreviousWorker)", flush=True)
     except Exception:
         pass
+
+    # Fallback for tenants that phrase this as a long custom question (e.g.
+    # Bank of America's "...or any of its related companies, affiliates or
+    # subsidiaries, including any predecessor organizations...") without the
+    # standard candidateIsPreviousWorker automation-id — find any Yes/No
+    # radio group whose question text mentions being previously employed/a
+    # contractor, and select No.
+    if not _prev_worker_answered:
+        try:
+            clicked = await page.evaluate("""
+                () => {
+                    const containers = document.querySelectorAll('[data-automation-id^="formField"]');
+                    for (const c of containers) {
+                        const text = (c.textContent || '').toLowerCase();
+                        if ((text.includes('employee') || text.includes('contractor') || text.includes('employed'))
+                            && text.length < 1200) {
+                            const radios = [...c.querySelectorAll('input[type="radio"]')];
+                            for (const r of radios) {
+                                const lbl = c.querySelector(`label[for="${r.id}"]`);
+                                const t = (lbl?.textContent || r.value || '').trim().toLowerCase();
+                                if (t === 'no') { r.click(); return text.slice(0, 80); }
+                            }
+                        }
+                    }
+                    return null;
+                }
+            """)
+            if clicked:
+                print(f"          [Info] Previously-employed question (custom) → No: {clicked!r}", flush=True)
+        except Exception as _pe:
+            print(f"          [Info] Previously-employed fallback error: {_pe}", flush=True)
 
     # "How Did You Hear About Us?" multiselect
     # Strategy: try multiple ways to open the dropdown, then select first non-phone option
@@ -394,24 +448,94 @@ async def _wd_my_information(page: Page, profile: dict, email: str, resume: Opti
             except Exception:
                 pass
 
+            # Preferred strategy: some tenants (e.g. Bank of America) show a
+            # search box at the top of this dropdown instead of (or in
+            # addition to) a plain category list — type "linkedin" into it to
+            # filter directly to the right leaf option, skipping the
+            # category/sub-option navigation entirely.
+            linkedin_clicked = False
+            try:
+                search_inp = page.locator(
+                    "[data-automation-id='promptSearchInput'], "
+                    "input[placeholder='Search'], "
+                    "input[placeholder*='earch'], "
+                    "[role='listbox'] input, "
+                    "[data-automation-id='searchBox'] input"
+                ).first
+                _search_count = await search_inp.count()
+                print(f"          [Source] search-box candidates found: {_search_count}", flush=True)
+                if _search_count > 0 and await search_inp.is_visible(timeout=800):
+                    await search_inp.click()
+                    await asyncio.sleep(0.2)
+                    await search_inp.type("linkedin", delay=60)
+                    await asyncio.sleep(1.2)
+                    for opt_sel in ("[data-automation-id='promptOption']", "[role='option']", "li"):
+                        for opt in await page.locator(opt_sel).all():
+                            try:
+                                if not await opt.is_visible(timeout=0):
+                                    continue
+                                text = (await opt.inner_text()).strip()
+                                if "linkedin" in text.lower() and "+" not in text:
+                                    await opt.click()
+                                    await asyncio.sleep(0.4)
+                                    linkedin_clicked = True
+                                    print(f"          [Source] search 'linkedin' → clicked {text!r}", flush=True)
+                                    break
+                            except Exception:
+                                continue
+                        if linkedin_clicked:
+                            break
+                    if not linkedin_clicked:
+                        print(f"          [Source] search 'linkedin' found no matching option", flush=True)
+                        try:
+                            await search_inp.fill("")
+                        except Exception:
+                            pass
+                        await asyncio.sleep(0.3)
+            except Exception as _se:
+                print(f"          [Source] search-box strategy error: {_se}", flush=True)
+
             # Adobe's source dropdown is a TWO-LEVEL hierarchical menu.
             # Level 1: categories ("Job Board", "Social Media", "Adobe Source", ...)
             # Level 2: sub-options within that category
             # Strategy: click first visible category, then click first sub-option.
 
             # Step 1 — click a category (prefer "Job Board", fall back to any visible li)
-            selected_category = False
-            for category_text in ("Job Board", "Social Media", "Adobe Source",
-                                   "External Organizations", "Through my University"):
-                try:
-                    cat = page.get_by_text(category_text).first
-                    if await cat.count() > 0 and await cat.is_visible(timeout=500):
-                        await cat.click()
-                        await asyncio.sleep(1)
-                        selected_category = True
-                        break
-                except Exception:
-                    pass
+            # Some tenants (e.g. Bank of America) only wire the click handler
+            # to the row's trailing chevron/arrow icon, not the text label —
+            # clicking plain text silently does nothing. Use JS to find the
+            # category row by its text, then click the LAST clickable child
+            # in that row (the chevron), falling back to the row itself.
+            selected_category = linkedin_clicked
+            if not selected_category:
+                for category_text in ("Social Media", "Job Board", "Adobe Source",
+                                       "External Organizations", "Through my University"):
+                    try:
+                        cat_text_el = page.get_by_text(
+                            re.compile(rf"^{re.escape(category_text)}$", re.I)
+                        ).last
+                        if await cat_text_el.count() == 0 or not await cat_text_el.is_visible(timeout=400):
+                            continue
+                        clicked_cat = await cat_text_el.evaluate("""
+                            el => {
+                                let row = el.closest('li, [role="option"], [data-automation-id="promptOption"]');
+                                if (!row) row = el.parentElement;
+                                if (!row) return false;
+                                const icon = row.querySelector('svg, [class*="chevron" i], [class*="arrow" i], [class*="icon" i]');
+                                const target = icon || row;
+                                target.dispatchEvent(new MouseEvent('mousedown', {bubbles: true}));
+                                target.dispatchEvent(new MouseEvent('mouseup',   {bubbles: true}));
+                                target.click();
+                                return true;
+                            }
+                        """)
+                        if clicked_cat:
+                            await asyncio.sleep(1)
+                            selected_category = True
+                            print(f"          [Source] category '{category_text}' expanded via chevron click", flush=True)
+                            break
+                    except Exception as _ce:
+                        print(f"          [Source] category '{category_text}' click error: {_ce}", flush=True)
 
             if not selected_category:
                 # Fall back: click the first visible li in the page that looks like a menu item
@@ -427,8 +551,11 @@ async def _wd_my_information(page: Page, profile: dict, email: str, resume: Opti
                 except Exception:
                     pass
 
-            # Step 2 — pick the first sub-option from whatever sub-menu appeared
-            try:
+            # Step 2 — prefer "LinkedIn" if present in this sub-menu, else first
+            # visible option. Skipped entirely if the search-box strategy above
+            # already found and clicked LinkedIn directly.
+            if not linkedin_clicked:
+              try:
                 for opt_sel in (
                     "[data-automation-id='promptOption']",
                     "[role='option']",
@@ -440,18 +567,55 @@ async def _wd_my_information(page: Page, profile: dict, email: str, resume: Opti
                             if not await opt.is_visible(timeout=0):
                                 continue
                             text = (await opt.inner_text()).strip()
-                            if text and "+" not in text and len(text) > 3:
+                            if text.lower() == "linkedin":
                                 await opt.click()
                                 await asyncio.sleep(0.4)
+                                linkedin_clicked = True
                                 raise StopIteration
                         except StopIteration:
                             raise
                         except Exception:
                             continue
-            except StopIteration:
+                    if linkedin_clicked:
+                        break
+              except StopIteration:
                 pass
-            except Exception:
+              except Exception:
                 pass
+
+            if not linkedin_clicked:
+                try:
+                    for opt_sel in (
+                        "[data-automation-id='promptOption']",
+                        "[role='option']",
+                        "li",
+                    ):
+                        opts = await page.locator(opt_sel).all()
+                        for opt in opts:
+                            try:
+                                if not await opt.is_visible(timeout=0):
+                                    continue
+                                text = (await opt.inner_text()).strip()
+                                if text and "+" not in text and len(text) > 3:
+                                    await opt.click()
+                                    await asyncio.sleep(0.4)
+                                    raise StopIteration
+                            except StopIteration:
+                                raise
+                            except Exception:
+                                continue
+                except StopIteration:
+                    pass
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+    try:
+        _src_final = page.locator("[data-automation-id='formField-source']").first
+        if await _src_final.count() > 0:
+            _src_text = (await _src_final.inner_text()).strip().replace("\n", " ")[:100]
+            print(f"          [Source] final field state: {_src_text!r}", flush=True)
     except Exception:
         pass
 
@@ -479,60 +643,63 @@ async def _wd_my_information(page: Page, profile: dict, email: str, resume: Opti
     await _wd_next(page)
 
 
-async def _wd_my_experience(page: Page, profile: dict, resume: Optional[Path]) -> None:
-    """Fill Workday 'My Experience' step — work history + education + resume upload."""
-    _log.step("Workday: My Experience")
-    # Upload resume first (early attempt), then retry at end after field fills
-    await _wd_upload_resume(page, resume)
-    await asyncio.sleep(0.5)
-
-
-    title   = profile.get("current_title") or "Software Engineer"
-    company = profile.get("current_company") or "Deloitte"
-    school  = profile.get("school", "")
-    degree  = profile.get("degree", "")
-    field_of_study = profile.get("field_of_study", profile.get("major", ""))
-    grad_yr = profile.get("graduation_year") or "2026"
-    start_month = profile.get("work_start_month") or "08"
-    start_yr = profile.get("work_start_year") or "2023"
-    end_month = profile.get("work_end_month")   # None = not set; skip end date fill if missing
-    end_yr    = profile.get("work_end_year")     # None = not set; skip end date fill if missing
-    currently_raw = profile.get("currently_employed", False)
-    currently_employed = currently_raw is True or str(currently_raw).lower() in ("true", "yes", "1")
-
-    _log.var("title", title)
-    _log.var("company", company)
-    _log.var("school", school);          not school         and _log.null("school", reason="not in profile")
-    _log.var("degree", degree);          not degree         and _log.null("degree", reason="not in profile")
-    _log.var("field_of_study", field_of_study); not field_of_study and _log.null("field_of_study", reason="not in profile")
-    _log.var("grad_yr", grad_yr)
-    _log.var("start_month", start_month)
-    _log.var("start_yr", start_yr)
-    _log.var("end_month", end_month);    end_month is None  and _log.null("end_month", reason="not in profile")
-    _log.var("end_yr", end_yr);          end_yr    is None  and _log.null("end_yr", reason="not in profile")
-    _log.var("currently_employed", currently_employed)
-    if not currently_employed and (not end_month or not end_yr):
-        _log.null("end_date", reason="currently_employed=False but end_month/end_yr not set")
-
-    # --- Work Experience fields ---
-    # Wait for the Work Experience section to render
+async def _wd_click_add_another(page: Page, section_index: int) -> bool:
+    """Click the Nth 'Add Another' button on the page (0=Work Experience, 1=Education)."""
     try:
-        await page.wait_for_selector("[data-automation-id='formField-jobTitle']", timeout=5000)
+        buttons = page.locator('button:has-text("Add Another")')
+        n = await buttons.count()
+        if n > section_index:
+            await buttons.nth(section_index).click()
+            await asyncio.sleep(1.0)
+            return True
+    except Exception as _e:
+        print(f"          [Exp] Add Another (section {section_index}) error: {_e}", flush=True)
+    return False
+
+
+async def _wd_click_with_js_fallback(page: Page, locator) -> bool:
+    """Click a locator; if it's outside the viewport / unreachable even with
+    force=True, fall back to a JS scrollIntoView+focus so subsequent fill()
+    calls still land on the right element."""
+    try:
+        await locator.click(force=True, timeout=5000)
+        return True
     except Exception:
-        await asyncio.sleep(1.5)
+        try:
+            el = await locator.element_handle()
+            if el:
+                await page.evaluate(
+                    "(el) => { el.scrollIntoView({block: 'center', behavior: 'instant'}); el.focus(); }",
+                    el,
+                )
+                await asyncio.sleep(0.3)
+                return True
+        except Exception:
+            pass
+    return False
 
-    # Job Title
-    await _wd_fill_input(page, "jobTitle", title)
-    # Company name — automation-id varies by portal
+
+async def _wd_fill_work_entry(page: Page, title: str, company: str,
+                               currently_employed: bool,
+                               start_month: str, start_yr: str,
+                               end_month: Optional[str], end_yr: Optional[str]) -> None:
+    """Fill the LAST (most recently added) Work Experience entry on the page."""
+    jt = page.locator("[data-automation-id='formField-jobTitle'] input:visible").last
+    if await jt.count() > 0:
+        await jt.fill(title)
     for aid in ("company", "employer", "companyName", "organizationName"):
-        if await _wd_fill_input(page, aid, company):
-            break
+        inp = page.locator(f"[data-automation-id='formField-{aid}'] input:visible").last
+        if await inp.count() > 0:
+            try:
+                await inp.fill(company)
+                break
+            except Exception:
+                continue
 
-    await asyncio.sleep(0.8)  # let React re-render after text inputs
+    await asyncio.sleep(0.8)
 
-    # "Currently work here" checkbox — force=True because Workday styles the real input hidden
     try:
-        chk = page.locator("[data-automation-id='formField-currentlyWorkHere'] input[type='checkbox']").first
+        chk = page.locator("[data-automation-id='formField-currentlyWorkHere'] input[type='checkbox']").last
         if await chk.count() > 0:
             if currently_employed != await chk.is_checked():
                 await chk.click(force=True)
@@ -540,37 +707,49 @@ async def _wd_my_experience(page: Page, profile: dict, resume: Optional[Path]) -
     except Exception:
         pass
 
-    # Workday date pickers split into separate month and year inputs.
-    # automation-id = 'dateSectionMonth-input' and 'dateSectionYear-input'
-    # DOM order with checkbox checked:   [WE-From-mo, WE-From-yr,  Edu-From-yr, Edu-To-yr]
-    # DOM order with checkbox unchecked: [WE-From-mo, WE-To-mo,   WE-From-yr,  WE-To-yr, Edu-From-yr, Edu-To-yr]
     try:
-        await _wd_fill_date(page, "startDate", start_month, start_yr)
-        if not currently_employed and end_month and end_yr:
-            await _wd_fill_date(page, "endDate", end_month, end_yr)
-        first_year = page.locator("[data-automation-id='formField-firstYearAttended'] [data-automation-id='dateSectionYear-input']").first
-        last_year = page.locator("[data-automation-id='formField-lastYearAttended'] [data-automation-id='dateSectionYear-input']").first
-        try:
-            grad_yr_int = int(re.sub(r"[^\d]", "", str(grad_yr))[:4])
-            if await first_year.count() > 0:
-                await first_year.fill(str(grad_yr_int - 1))
-            if await last_year.count() > 0:
-                await last_year.fill(str(grad_yr_int))
-                await last_year.press("Tab")
-        except (ValueError, TypeError):
-            pass
-        print(f"          [Exp] Work dates: {start_month}/{start_yr} to {end_month}/{end_yr}", flush=True)
-    except Exception as _e:
-        print(f"          [Exp] Date fill error: {_e}", flush=True)
+        from_month_in = page.locator(
+            "[data-automation-id='formField-startDate'] [data-automation-id='dateSectionMonth-input']"
+        ).last
+        from_year_in = page.locator(
+            "[data-automation-id='formField-startDate'] [data-automation-id='dateSectionYear-input']"
+        ).last
+        if await from_month_in.count() > 0:
+            await from_month_in.scroll_into_view_if_needed()
+            await _wd_click_with_js_fallback(page, from_month_in)
+            await from_month_in.fill(str(start_month).zfill(2), force=True)
+        if await from_year_in.count() > 0:
+            await from_year_in.fill(str(start_yr), force=True)
 
-    # --- Education fields ---
-    # School name — typeahead searchable field; force-click to avoid is_visible issues
+        if not currently_employed and end_month and end_yr:
+            to_month_in = page.locator(
+                "[data-automation-id='formField-endDate'] [data-automation-id='dateSectionMonth-input']"
+            ).last
+            to_year_in = page.locator(
+                "[data-automation-id='formField-endDate'] [data-automation-id='dateSectionYear-input']"
+            ).last
+            if await to_month_in.count() > 0:
+                await to_month_in.scroll_into_view_if_needed()
+                await _wd_click_with_js_fallback(page, to_month_in)
+                await to_month_in.fill(str(end_month).zfill(2), force=True)
+            if await to_year_in.count() > 0:
+                await to_year_in.fill(str(end_yr), force=True)
+        print(f"          [Exp] Work entry: {title} @ {company} — {start_month}/{start_yr} to "
+              f"{'present' if currently_employed else f'{end_month}/{end_yr}'}", flush=True)
+    except Exception as _e:
+        print(f"          [Exp] Work entry date fill error: {_e}", flush=True)
+
+
+async def _wd_fill_education_entry(page: Page, school: str, degree: str, field_of_study: str,
+                                    start_month: Optional[str] = None, start_year: Optional[str] = None,
+                                    end_month: Optional[str] = None, end_year: Optional[str] = None) -> None:
+    """Fill the LAST (most recently added) Education entry on the page."""
     try:
         for sch_aid in ("schoolName", "school", "university"):
-            container = page.locator(f"[data-automation-id='formField-{sch_aid}']").first
+            container = page.locator(f"[data-automation-id='formField-{sch_aid}']").last
             if await container.count() == 0:
                 continue
-            inp = container.locator("input:visible").first
+            inp = container.locator("input:visible").last
             if await inp.count() == 0:
                 continue
             await inp.click()
@@ -596,36 +775,14 @@ async def _wd_my_experience(page: Page, profile: dict, resume: Optional[Path]) -
     except Exception:
         pass
 
-    # Degree — 4 strategies tried in order:
     _deg_filled = False
     _degree_words = degree.lower().split()
     _deg_kw = "master" if "master" in degree.lower() else (_degree_words[0] if _degree_words else "bachelor")
 
-    # One-shot DOM inspection to understand the degree field structure
-    try:
-        _deg_dbg = await page.evaluate("""
-            () => {
-                const c = document.querySelector("[data-automation-id='formField-degree']");
-                if (!c) return {error: 'container not found'};
-                return {
-                    selects:  c.querySelectorAll('select').length,
-                    inputs:   c.querySelectorAll('input').length,
-                    buttons:  c.querySelectorAll('button').length,
-                    roles:    [...c.querySelectorAll('[role]')].map(e=>e.getAttribute('role')+':'+e.getAttribute('data-automation-id')),
-                    html:     c.innerHTML.substring(0, 400)
-                };
-            }
-        """)
-        print(f"          [Deg] DOM: selects={_deg_dbg.get('selects')} inputs={_deg_dbg.get('inputs')} buttons={_deg_dbg.get('buttons')} roles={_deg_dbg.get('roles')}", flush=True)
-        print(f"          [Deg] HTML: {_deg_dbg.get('html','')[:200]}", flush=True)
-    except Exception as _de:
-        print(f"          [Deg] debug error: {_de}", flush=True)
-
-    # Strategy 1: click the button trigger (force=True), then pick matching option
     if not _deg_filled:
         try:
-            container = page.locator("[data-automation-id='formField-degree']").first
-            btn = container.locator("button:visible").first
+            container = page.locator("[data-automation-id='formField-degree']").last
+            btn = container.locator("button:visible").last
             if await btn.count() > 0:
                 await btn.click(force=True)
                 await asyncio.sleep(0.8)
@@ -639,7 +796,7 @@ async def _wd_my_experience(page: Page, profile: dict, resume: Optional[Path]) -
                     for opt in opts:
                         try:
                             txt = (await opt.inner_text()).strip().lower()
-                            if _deg_kw in txt:
+                            if _deg_kw in txt and await opt.is_visible(timeout=0):
                                 await opt.click(force=True)
                                 _deg_filled = True
                                 print(f"          [Exp] Degree S1 via '{opt_sel}': {txt}", flush=True)
@@ -653,11 +810,10 @@ async def _wd_my_experience(page: Page, profile: dict, resume: Optional[Path]) -
         except Exception as _e:
             print(f"          [Exp] Degree S1 error: {_e}", flush=True)
 
-    # Strategy 2: click the input (force), type keyword, pick any dropdown option
     if not _deg_filled:
         try:
-            container = page.locator("[data-automation-id='formField-degree']").first
-            inp = container.locator("input:visible").first
+            container = page.locator("[data-automation-id='formField-degree']").last
+            inp = container.locator("input:visible").last
             if await inp.count() > 0:
                 await inp.click(force=True)
                 await asyncio.sleep(0.3)
@@ -687,64 +843,192 @@ async def _wd_my_experience(page: Page, profile: dict, resume: Optional[Path]) -
         except Exception as _e:
             print(f"          [Exp] Degree S2 error: {_e}", flush=True)
 
-    # Strategy 3: keyboard navigation — Down arrow to first option, Enter
-    if not _deg_filled:
-        try:
-            container = page.locator("[data-automation-id='formField-degree']").first
-            btn = container.locator("button:visible").first
-            if await btn.count() == 0:
-                btn = container.locator("input:visible").first
-            if await btn.count() > 0:
-                await btn.click(force=True)
-                await asyncio.sleep(0.5)
-                await page.keyboard.press("ArrowDown")
-                await asyncio.sleep(0.3)
-                # Navigate to Master option (usually around index 4-6 in degree lists)
-                for _ in range(6):
-                    focused = await page.evaluate("document.activeElement?.textContent")
-                    if focused and _deg_kw in focused.lower():
-                        await page.keyboard.press("Enter")
-                        _deg_filled = True
-                        print(f"          [Exp] Degree S3 keyboard: {focused}", flush=True)
-                        break
-                    await page.keyboard.press("ArrowDown")
-                    await asyncio.sleep(0.15)
-                if not _deg_filled:
-                    await page.keyboard.press("Escape")
-        except Exception as _e:
-            print(f"          [Exp] Degree S3 error: {_e}", flush=True)
-
-    # Strategy 4: JS — find any visible list items after clicking container and pick matching
-    if not _deg_filled:
-        try:
-            container = page.locator("[data-automation-id='formField-degree']").first
-            await container.click(force=True)
+    # Field of Study — scrollable checkbox list, find and click the matching option
+    try:
+        container = page.locator("[data-automation-id='formField-fieldOfStudy']").last
+        if await container.count() == 0:
+            container = page.locator("[data-automation-id='formField-major']").last
+        trigger = container.locator("input:visible, button:visible").last
+        if await trigger.count() > 0:
+            await trigger.click(force=True)
             await asyncio.sleep(0.8)
-            result = await page.evaluate(f"""
+            fos_key = field_of_study.lower()
+            clicked = await page.evaluate(f"""
                 () => {{
-                    const kw = '{_deg_kw}';
-                    const candidates = [...document.querySelectorAll('li, [role="option"]')];
-                    const match = candidates.find(el => el.textContent.toLowerCase().includes(kw)
-                                                     && el.offsetParent !== null);
+                    const kw = {json.dumps(fos_key)};
+                    const opts = [...document.querySelectorAll('[role="option"], li')];
+                    const match = opts.find(el => el.textContent.toLowerCase().includes(kw) && el.offsetParent !== null);
                     if (match) {{ match.click(); return match.textContent.trim(); }}
                     return null;
                 }}
             """)
-            if result:
-                _deg_filled = True
-                print(f"          [Exp] Degree S4 JS click: {result}", flush=True)
+            if clicked:
+                print(f"          [Exp] Field of study: {clicked}", flush=True)
             else:
                 await page.keyboard.press("Escape")
-        except Exception as _e:
-            print(f"          [Exp] Degree S4 error: {_e}", flush=True)
+    except Exception as _e:
+        print(f"          [Exp] Field of study error: {_e}", flush=True)
 
-    for field_aid in ("fieldOfStudy", "field-of-study", "major", "discipline"):
-        if await _wd_dropdown(page, field_aid, field_of_study):
-            print(f"          [Exp] Field of study: {field_of_study}", flush=True)
-            break
-        if await _wd_fill_input(page, field_aid, field_of_study):
-            print(f"          [Exp] Field of study: {field_of_study}", flush=True)
-            break
+    # Attended-from / Attended-to dates, if this Education entry has them
+    try:
+        from_month_in = page.locator(
+            "[data-automation-id='formField-startDate'] [data-automation-id='dateSectionMonth-input']"
+        ).last
+        from_year_in = page.locator(
+            "[data-automation-id='formField-startDate'] [data-automation-id='dateSectionYear-input']"
+        ).last
+        if start_month and await from_month_in.count() > 0:
+            await from_month_in.scroll_into_view_if_needed()
+            await _wd_click_with_js_fallback(page, from_month_in)
+            await from_month_in.fill(str(start_month).zfill(2), force=True)
+        if start_year and await from_year_in.count() > 0:
+            await from_year_in.fill(str(start_year), force=True)
+
+        to_month_in = page.locator(
+            "[data-automation-id='formField-endDate'] [data-automation-id='dateSectionMonth-input']"
+        ).last
+        to_year_in = page.locator(
+            "[data-automation-id='formField-endDate'] [data-automation-id='dateSectionYear-input']"
+        ).last
+        if end_month and await to_month_in.count() > 0:
+            await to_month_in.scroll_into_view_if_needed()
+            await _wd_click_with_js_fallback(page, to_month_in)
+            await to_month_in.fill(str(end_month).zfill(2), force=True)
+        if end_year and await to_year_in.count() > 0:
+            await to_year_in.fill(str(end_year), force=True)
+
+        if start_month or end_month:
+            print(f"          [Exp] Education dates: {start_month}/{start_year} to "
+                  f"{end_month}/{end_year}", flush=True)
+    except Exception as _e:
+        print(f"          [Exp] Education dates error: {_e}", flush=True)
+
+
+async def _wd_my_experience(page: Page, profile: dict, resume: Optional[Path]) -> None:
+    """Fill Workday 'My Experience' step — work history + education + resume upload."""
+    _log.step("Workday: My Experience")
+
+    try:
+        await page.wait_for_selector("[data-automation-id='formField-jobTitle']", timeout=5000)
+    except Exception:
+        await asyncio.sleep(1.5)
+
+    # Detect entries already prefilled by Workday's "Use My Last Application"
+    # feature (copied from a prior submitted application on this tenant). If
+    # the first Work Experience entry already has a Job Title, treat the
+    # whole section (work history, education, resume) as pre-populated and
+    # skip our own fill logic entirely — re-running it would either duplicate
+    # entries (via "Add Another") or overwrite correct prefilled data.
+    # Data prefilled by "Use My Last Application" can populate asynchronously
+    # a beat after the field containers first render, so poll a few times
+    # rather than checking once immediately.
+    already_filled = False
+    for _attempt in range(6):
+        try:
+            jt0 = page.locator("[data-automation-id='formField-jobTitle'] input").first
+            if await jt0.count() > 0:
+                val = (await jt0.input_value()).strip()
+                if val:
+                    already_filled = True
+                    break
+        except Exception:
+            pass
+        await asyncio.sleep(0.5)
+
+    if already_filled:
+        # Do NOT re-upload the resume here — "Use My Last Application" has
+        # already attached one, and re-uploading on top of it was found to
+        # put the page into a state where "My Experience" fails server-side
+        # validation on Next (Workday still shows the old
+        # "successfully uploaded" toast, but the step silently won't advance).
+        print(f"          [Exp] Work/education entries already prefilled (Use My Last "
+              f"Application) — skipping fill loop and resume re-upload", flush=True)
+        await _wd_fill_field(page, "linkedinUrl",  profile.get("linkedin_url", ""))
+        await _wd_fill_field(page, "portfolioUrl", profile.get("website_url", ""))
+        await _wd_next(page)
+        return
+
+    # Not prefilled by "Use My Last Application" — fall back to filling
+    # everything manually, starting with the resume upload.
+    await _wd_upload_resume(page, resume)
+    await asyncio.sleep(0.5)
+
+    work_history = profile.get("work_history") or [{
+        "title": profile.get("current_title") or "Software Engineer",
+        "company": profile.get("current_company") or "Deloitte",
+        "current": True,
+        "start_month": (profile.get("work_start_month") or "08").zfill(2),
+        "start_year": profile.get("work_start_year") or "2023",
+    }]
+    education_history = profile.get("education_history") or [{
+        "school": profile.get("school", ""),
+        "degree": profile.get("degree", ""),
+        "field": profile.get("field_of_study", profile.get("major", "")),
+    }]
+
+    _log.var("work_history_count", len(work_history))
+    _log.var("education_history_count", len(education_history))
+
+    # Clean up stale Work Experience / Education entries left over from a
+    # previous interrupted attempt on this same job's draft (Workday
+    # auto-saves drafts server-side per requisition, so repeated retries can
+    # accumulate duplicate entries). Scoped strictly to headings matching
+    # "Work Experience N" / "Education N" (N>=2) — must NOT touch the
+    # resume's own "Delete" link or any other unrelated Delete button.
+    try:
+        for _ in range(10):  # safety cap
+            clicked = await page.evaluate("""
+                () => {
+                    const headings = [...document.querySelectorAll('h3, h4, strong, div, span')]
+                        .filter(el => /^(Work Experience|Education) [2-9]\\d*$/.test(el.textContent.trim()));
+                    for (const h of headings) {
+                        let scope = h.closest('div');
+                        for (let i = 0; i < 6 && scope; i++) {
+                            const btn = [...scope.querySelectorAll('button')]
+                                .find(b => b.textContent.trim() === 'Delete');
+                            if (btn) { btn.scrollIntoView(); btn.click(); return h.textContent.trim(); }
+                            scope = scope.parentElement;
+                        }
+                    }
+                    return null;
+                }
+            """)
+            if not clicked:
+                break
+            print(f"          [Exp] Deleted stale entry: {clicked}", flush=True)
+            await asyncio.sleep(0.8)
+    except Exception as _ce:
+        print(f"          [Exp] Stale-entry cleanup error: {_ce}", flush=True)
+
+    for i, entry in enumerate(work_history):
+        if i > 0:
+            await _wd_click_add_another(page, 0)
+        await _wd_fill_work_entry(
+            page,
+            entry.get("title", ""),
+            entry.get("company", ""),
+            bool(entry.get("current", False)),
+            entry.get("start_month", "08"),
+            entry.get("start_year", "2023"),
+            entry.get("end_month"),
+            entry.get("end_year"),
+        )
+        await asyncio.sleep(0.5)
+
+    for i, entry in enumerate(education_history):
+        if i > 0:
+            await _wd_click_add_another(page, 1)
+        await _wd_fill_education_entry(
+            page,
+            entry.get("school", ""),
+            entry.get("degree", ""),
+            entry.get("field", ""),
+            entry.get("start_month"),
+            entry.get("start_year"),
+            entry.get("end_month"),
+            entry.get("end_year"),
+        )
+        await asyncio.sleep(0.5)
 
     # LinkedIn / website
     await _wd_fill_field(page, "linkedinUrl",  profile.get("linkedin_url", ""))
@@ -786,16 +1070,48 @@ async def _wd_questions(page: Page, profile: dict, email: str) -> None:
     # Navigation keywords — skip any element whose context is just the nav bar
     _NAV_SKIP = {"search for jobs", "candidate home", "sign in", "settings", "back to job posting"}
 
-    def _classify(parent_text: str) -> str:
+    # Demographic/self-ID fields (Gender, Race/Ethnicity, Veteran status,
+    # Disability) belong to the separate Voluntary Disclosures / Self Identify
+    # steps and have dedicated handling there (_wd_voluntary / _wd_self_identify).
+    # Workday's SPA sometimes bleeds a Voluntary-Disclosures field into this
+    # step's error-retry scan during the page transition — _classify() must
+    # never guess yes/no for these, since "no" or "yes" both misfire (e.g. the
+    # substring "no" inside "prefer NOt to disclose" was previously matching
+    # and silently mis-setting Gender). Returning None tells every call site
+    # to skip the field entirely rather than answer it wrong.
+    def _is_demographic_field(parent_text: str) -> bool:
         pt = parent_text.lower()
+        return any(k in pt for k in (
+            "select your gender", "gender*", "gender identity",
+            "ethnicity", "race*", "racial", "hispanic or latino",
+            "veteran status", "protected veteran", "disability status",
+            "voluntary self-identification",
+        ))
+
+    def _classify(parent_text: str):
+        pt = parent_text.lower()
+        if _is_demographic_field(pt):
+            return None
         if any(k in pt for k in ("sponsor", "visa", "h-1b", "h1b", "employment visa")):
             return "yes" if needs_sponsorship else "no"
-        if any(k in pt for k in ("worked at adobe", "worked for adobe", "capacity:",
-                                  "ever work", "formerly employed", "previous adobe")):
-            return "no"
         if "relocat" in pt:
             return "yes" if open_to_relocation else "no"
-        return "yes"
+        # Eligibility questions where "yes" is the truthful/required answer.
+        if any(k in pt for k in (
+            "18 years of age", "at least 18", "legally authorized to work",
+            "authorized to work in the united states",
+        )):
+            return "yes"
+        # Everything else on Workday's Application Questions step is a
+        # background/disclosure-style question framed as "have you ever /
+        # do you currently ... [relative | contractor | veteran | prior
+        # employee of X | dealer | spouse's military service]" — "no" is
+        # both the safe default and the truthful answer for this candidate.
+        # A bare "yes" default here previously caused real applications to
+        # falsely claim relatives at the company, veteran status, and prior
+        # contractor work — never default affirmative on an unmatched
+        # background question.
+        return "no"
 
     def _is_nav_el(parent_text: str) -> bool:
         pt = parent_text.lower()
@@ -864,7 +1180,13 @@ async def _wd_questions(page: Page, profile: dict, email: str) -> None:
         await page.keyboard.press("Escape")
         return False
 
-    async def _answer_from_trigger(trigger_el, want: str, label: str) -> bool:
+    async def _answer_from_trigger(trigger_el, want, label: str) -> bool:
+        if not want:
+            # want is None for demographic fields (Gender/Race/Veteran/
+            # Disability) that _classify() deliberately refuses to guess —
+            # those belong to Voluntary Disclosures / Self Identify, not here.
+            print(f"          [Q] skipping non-yes/no field: '{label[:70]}'", flush=True)
+            return False
         try:
             try:
                 await trigger_el.scroll_into_view_if_needed()
@@ -901,6 +1223,56 @@ async def _wd_questions(page: Page, profile: dict, email: str) -> None:
         except Exception:
             pass
         return ""
+
+    # ── HARDCODED FAST PATH: T-Mobile's known Application Questions set ──────
+    # These exact questions recur across T-Mobile Workday postings. Answering
+    # them directly by distinctive substring is faster and more deterministic
+    # than the generic multi-strategy scan below (which still runs afterward
+    # as a fallback for anything not in this list, e.g. other tenants).
+    _tmobile_qa = [
+        ("at least 18 years of age", "yes"),
+        ("legally authorized to work in the united states", "yes"),
+        ("require sponsorship of a visa", "yes" if needs_sponsorship else "no"),
+        ("directly employed with deutsche telekom", "no"),
+        ("served in the u.s. military", "no"),
+        ("relatives employed by t-mobile", "no"),
+        ("authorized dealer of t-mobile", "no"),
+        ("working as a contractor for t-mobile", "no"),
+    ]
+    try:
+        sel_one_locs = await page.locator("text='Select One'").all()
+        for el in sel_one_locs:
+            try:
+                parent_text = await el.evaluate("""
+                    el => {
+                        let p = el.parentElement;
+                        for (let i = 0; i < 12 && p; i++, p = p.parentElement) {
+                            const t = p.textContent.trim();
+                            if (t.length > 10 && t.length < 800) return t;
+                        }
+                        return '';
+                    }
+                """)
+                if not parent_text or _is_nav_el(parent_text):
+                    continue
+                pt_lower = parent_text.lower()
+                match = next((ans for kw, ans in _tmobile_qa if kw in pt_lower), None)
+                if match is None:
+                    continue
+                bk = await _box_key(el)
+                if bk and bk in answered_boxes:
+                    continue
+                trigger = await el.evaluate_handle("""
+                    el => el.closest('button, [role="button"]') || el
+                """)
+                await _answer_from_trigger(trigger.as_element(), match, parent_text[:70])
+                if bk:
+                    answered_boxes.add(bk)
+                await asyncio.sleep(0.2)
+            except Exception:
+                pass
+    except Exception as e:
+        print(f"          [Q] Hardcoded fast-path error: {e}", flush=True)
 
     # ── STRATEGY A: "Select One" text elements ────────────────────────────────
     # Finds any DOM element (div, button, span) that shows the text "Select One"
@@ -1176,6 +1548,30 @@ async def _wd_questions(page: Page, profile: dict, email: str) -> None:
     except Exception as e:
         print(f"          [Q] StratE error: {e}", flush=True)
 
+    # ── STRATEGY E2: "Are you interested in relocating?" checkbox group ──────
+    # Distinct from Strategy E's Adobe-specific "never worked" list — this is
+    # T-Mobile's relocation-preference question (Local / Statewide /
+    # Nationwide / Anywhere / Not interested in relocating), a plain
+    # multi-select checkbox group with no dropdown trigger.
+    try:
+        want_label = "Anywhere" if open_to_relocation else "Not interested in relocating"
+        relocate_heading = page.get_by_text(re.compile(r"interested in relocating", re.I)).first
+        if await relocate_heading.count() > 0:
+            target_label = page.locator("label").filter(
+                has_text=re.compile(rf"^{re.escape(want_label)}$", re.I)
+            ).first
+            if await target_label.count() > 0:
+                lbl_for = await target_label.get_attribute("for") or ""
+                cb = page.locator(f"[id='{lbl_for}']").first if lbl_for else None
+                if cb and await cb.count() > 0:
+                    if not await cb.is_checked():
+                        await cb.click(force=True)
+                else:
+                    await target_label.click(force=True)
+                print(f"          [Q] Relocation preference → '{want_label}'", flush=True)
+    except Exception as e:
+        print(f"          [Q] Relocation checkbox error: {e}", flush=True)
+
     # ── STRATEGY F: Native <select> elements ─────────────────────────────────
     try:
         native_sels = await page.locator("select").all()
@@ -1346,10 +1742,117 @@ async def _wd_questions(page: Page, profile: dict, email: str) -> None:
         await asyncio.sleep(1.5)
 
 
-async def _wd_voluntary(page: Page, profile: dict = None) -> None:
+async def _wd_signin_if_needed(page: Page, profile: dict, email: str) -> bool:
+    """
+    Handle a standalone Workday Sign In page — appears either directly
+    (account already exists) or right after Create Account submits
+    (T-Mobile redirects to /login instead of continuing the wizard).
+    Returns True if it handled (and submitted) a sign-in form.
+    """
+    # Sign In can appear as a standalone page (URL contains "/login") OR as
+    # an in-page modal overlay triggered by a top-nav "Sign In" link — the
+    # modal case has no distinct URL, so fall back to checking for the
+    # email/password inputs directly rather than gating on heading text.
+    if "/login" not in page.url:
+        heading = page.get_by_text(re.compile(r"^Sign In$", re.I)).first
+        if await heading.count() == 0:
+            return False
+
+    email_input = page.locator(
+        "input[data-automation-id='email'], [data-automation-id='email'] input, input[type='email']"
+    ).first
+    pw_input = page.locator(
+        "input[data-automation-id='password'], [data-automation-id='password'] input, input[type='password']"
+    ).first
+    if await email_input.count() == 0 or await pw_input.count() == 0:
+        return False
+    if not await email_input.is_visible(timeout=1000) or not await pw_input.is_visible(timeout=1000):
+        return False
+
+    password = profile.get("workday_account_password", "")
+    print(f"          [Workday] Sign-in gate detected — signing in", flush=True)
+    await email_input.fill(email)
+    await pw_input.fill(password)
+    await asyncio.sleep(0.3)
+
+    submit = page.locator("[data-automation-id='signInSubmitButton']").first
+    if await submit.count() == 0:
+        # Fall back to role-based match, but exclude the top-nav "Sign In"
+        # button (data-automation-id='utilityButtonSignIn') which merely
+        # reopens this same modal instead of submitting it.
+        submit = page.locator(
+            "button:not([data-automation-id='utilityButtonSignIn'])"
+        ).filter(has_text=re.compile(r"^Sign In$", re.I)).last
+    try:
+        await submit.click(timeout=5000)
+    except Exception:
+        await submit.click(force=True)
+    await _wd_wait_ready(page, timeout=10000)
+    print(f"          [Workday] Sign-in submitted", flush=True)
+    return True
+
+
+async def _wd_create_account_if_needed(page: Page, profile: dict, email: str) -> bool:
+    """
+    Some Workday tenants (e.g. T-Mobile) gate the flow mid-form with a
+    'Create Account' sub-step (Email / Password / Verify Password + agree
+    checkbox), rather than at the initial apply-button gate.
+    Returns True if it handled (and submitted) an account-creation form,
+    or delegated to a follow-up sign-in form.
+    """
+    if await _wd_signin_if_needed(page, profile, email):
+        return True
+
+    email_ff = page.locator("[data-automation-id='formField-email']").first
+    pw_ff    = page.locator("[data-automation-id='formField-password']").first
+    submit   = page.locator("[data-automation-id='createAccountSubmitButton']").first
+    if await email_ff.count() == 0 or await pw_ff.count() == 0 or await submit.count() == 0:
+        return False
+
+    password = profile.get("workday_account_password", "")
+    print(f"          [Workday] Create-account gate detected — filling email/password", flush=True)
+
+    async def _fill_ff(ff, value):
+        inp = ff.locator("input").first
+        if await inp.count() > 0:
+            await inp.fill(value)
+
+    await _fill_ff(email_ff, email)
+    await _fill_ff(pw_ff, password)
+    verify_ff = page.locator("[data-automation-id='formField-verifyPassword']").first
+    if await verify_ff.count() > 0:
+        await _fill_ff(verify_ff, password)
+
+    # Agreement checkbox — the only formField with an empty aid suffix
+    try:
+        checkbox = page.locator("[data-automation-id='formField-'] input[type='checkbox']").first
+        if await checkbox.count() > 0 and not await checkbox.is_checked():
+            await checkbox.click(force=True)
+    except Exception:
+        pass
+
+    await asyncio.sleep(0.5)
+    try:
+        await submit.click(timeout=5000)
+    except Exception:
+        # A transparent overlay (data-automation-id='click_filter') often
+        # intercepts pointer events on this button — force bypasses that check.
+        await submit.click(force=True)
+    await _wd_wait_ready(page, timeout=10000)
+    print(f"          [Workday] Create-account submitted", flush=True)
+    # T-Mobile redirects to a separate /login page after account creation
+    # instead of continuing straight into the wizard — handle that too.
+    await _wd_signin_if_needed(page, profile, email)
+    return True
+
+
+async def _wd_voluntary(page: Page, profile: dict = None, email: str = "") -> None:
     """Fill Workday 'Voluntary Disclosures' step (EEO, gender, veteran, disability)."""
     _log.step("Workday: Voluntary Disclosures")
     _prof = profile or {}
+
+    if await _wd_create_account_if_needed(page, _prof, email or _prof.get("email", "")):
+        return
     _gender_val = (_prof.get("gender") or "Male").strip().lower()       # "male" or "female"
     _race_val   = (_prof.get("race") or "Asian").strip().lower()        # "asian", "white", etc.
     _log.var("gender", _gender_val)
@@ -1430,6 +1933,60 @@ async def _wd_voluntary(page: Page, profile: dict = None) -> None:
                 return True
         await page.keyboard.press("Escape")
         return False
+
+    # Strategy 0: "Yes, I agree" consent field for the Personal Information
+    # Statement (EEO self-ID disclosure). Its formField sits inside a very
+    # long block of legal text, which breaks the other strategies' ancestor
+    # text-climbing (capped at 800 chars) — so handle it directly here by
+    # opening any still-unanswered "Select One" trigger and checking its
+    # OPTIONS for "yes, i agree" rather than relying on surrounding context.
+    try:
+        for _attempt in range(6):
+            agree_handled = False
+            for btn in await page.locator("button, [role='button']").all():
+                try:
+                    t = (await btn.inner_text()).strip().lower()
+                    if t not in ("select one", "", "-- select --", "please select", "select..."):
+                        continue
+                    await btn.scroll_into_view_if_needed()
+                    await btn.click(force=True)
+                    await asyncio.sleep(0.8)
+                    clicked_agree = False
+                    for opt_sel in ("[data-automation-id='promptOption']", "[role='option']", "li[tabindex]"):
+                        for opt in await page.locator(opt_sel).all():
+                            try:
+                                ot = (await opt.inner_text()).strip().lower()
+                                if "yes, i agree" in ot or ot == "i agree":
+                                    await opt.click(force=True)
+                                    clicked_agree = True
+                                    print(f"          [VD] Strat0 'Yes, I agree' → checked", flush=True)
+                                    break
+                            except Exception:
+                                pass
+                        if clicked_agree:
+                            break
+                    if not clicked_agree:
+                        await page.keyboard.press("Escape")
+                    else:
+                        agree_handled = True
+                        await asyncio.sleep(0.3)
+                    break  # re-query buttons after each interaction
+                except Exception:
+                    pass
+            if not agree_handled:
+                break
+    except Exception as _e:
+        print(f"          [VD] Strat0 error: {_e}", flush=True)
+
+    # Also cover the case where "Yes, I agree" is a plain visible radio/label
+    # (not hidden inside a closed dropdown).
+    try:
+        direct = page.get_by_text(re.compile(r"^Yes,?\s*I agree$", re.I)).first
+        if await direct.count() > 0 and await direct.is_visible(timeout=1000):
+            await direct.click(force=True)
+            print(f"          [VD] Strat0b direct 'Yes, I agree' click", flush=True)
+    except Exception:
+        pass
 
     # Diagnostic: dump all buttons + form fields on this page
     try:
@@ -2288,7 +2845,7 @@ async def setup_workday_session(company_rec: dict, email: str) -> None:
         print(f"  All future apply runs will use this session.")
 
 
-async def _wd_handle_account_gate(page: Page, email: str) -> None:
+async def _wd_handle_account_gate(page: Page, email: str, profile: Optional[dict] = None) -> None:
     """
     Workday gate page handler.
     Priority order:
@@ -2296,6 +2853,73 @@ async def _wd_handle_account_gate(page: Page, email: str) -> None:
       2. Guest: "Apply Manually" / "Apply Now" — fallback if not signed in
     """
     await _wd_wait_ready(page, timeout=10000)
+
+    # -1. If the top-nav shows a "Sign In" link (guest/unauthenticated —
+    # distinct from the modal's "Continue as Guest"/"Use My Last Application"
+    # buttons), sign in explicitly first. "Use My Last Application" only
+    # actually prefills data when the session is authenticated; otherwise it
+    # silently falls through to an empty guest wizard.
+    if profile is not None:
+        try:
+            signin_link = page.get_by_text(re.compile(r"^Sign In$", re.I)).first
+            if await signin_link.count() > 0 and await signin_link.is_visible(timeout=1500):
+                original_url = page.url
+                print(f"          [Workday] Gate: top-nav shows 'Sign In' — not "
+                      f"authenticated, signing in", flush=True)
+                await signin_link.click()
+                await _wd_wait_ready(page)
+                try:
+                    await page.screenshot(path="/tmp/wd_signin_debug_1_clicked.png")
+                except Exception:
+                    pass
+                print(f"          [Workday] Gate: after clicking Sign In, url={page.url}", flush=True)
+                signed_in_ok = await _wd_signin_if_needed(page, profile, email)
+                print(f"          [Workday] Gate: _wd_signin_if_needed returned {signed_in_ok}, "
+                      f"url={page.url}", flush=True)
+                await asyncio.sleep(1.0)
+                try:
+                    await page.screenshot(path="/tmp/wd_signin_debug_2_after_signin.png")
+                except Exception:
+                    pass
+                if page.url != original_url:
+                    print(f"          [Workday] Gate: re-navigating to job apply page "
+                          f"after sign-in", flush=True)
+                    await page.goto(original_url, wait_until="domcontentloaded", timeout=20000)
+                    await _wd_wait_ready(page)
+                    await asyncio.sleep(1.0)
+                try:
+                    await page.screenshot(path="/tmp/wd_signin_debug_3_final.png")
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    # 0. "Use My Last Application" — Workday's own prefill-from-prior-submission
+    # feature. When present (candidate has at least one prior submitted
+    # application on this tenant), it copies My Information + My Experience
+    # (work history, education, resume) from the last submitted application,
+    # which is far more reliable than our own field-by-field fill logic.
+    # Requires the session to actually be signed in — if not, Workday
+    # redirects to a standalone /login page instead of the wizard, so we
+    # detect and complete sign-in right here before returning.
+    _skip_uma = bool(profile and profile.get("skip_use_last_application"))
+    try:
+        uma = page.get_by_text(re.compile(r"^Use My Last Application$", re.I)).first
+        if not _skip_uma and await uma.count() > 0 and await uma.is_visible(timeout=2000):
+            await uma.click()
+            await _wd_wait_ready(page)
+            print(f"          [Workday] Gate: clicked 'Use My Last Application'", flush=True)
+            if profile is not None:
+                signed_in = await _wd_signin_if_needed(page, profile, email)
+                if signed_in:
+                    print(f"          [Workday] Gate: signed in after 'Use My Last "
+                          f"Application' redirect — retrying", flush=True)
+                    # After signing in we land back on the career site, not the
+                    # wizard — re-run the gate from scratch on the same page.
+                    await _wd_handle_account_gate(page, email, profile)
+            return
+    except Exception:
+        pass
 
     # 1. Authenticated state: Workday shows "Continue as [Name]" when signed in
     try:
@@ -2385,6 +3009,21 @@ async def _fill_workday(
     print(f"          [Workday] Waiting for page load...", flush=True)
     await _wd_wait_ready(page, timeout=30000)
 
+    # Some tenants (e.g. Bank of America) show a cookie-consent banner that
+    # overlays the whole page and blocks every subsequent interaction —
+    # dismiss it before anything else. Prefer "Decline"/"Reject" (most
+    # privacy-preserving) and fall back to "Accept" if that's the only option.
+    try:
+        for _label in ("Decline", "Reject All", "Reject", "Accept Cookies", "Accept All", "Accept"):
+            _btn = page.get_by_role("button", name=re.compile(rf"^{re.escape(_label)}$", re.I)).first
+            if await _btn.count() > 0 and await _btn.is_visible(timeout=1000):
+                await _btn.click()
+                print(f"          [Workday] Dismissed cookie banner via '{_label}'", flush=True)
+                await asyncio.sleep(0.5)
+                break
+    except Exception:
+        pass
+
     try:
         body_preview = (await page.inner_text("body"))[:300].replace("\n", " ").strip()
         print(f"          [Workday] Page state: {body_preview[:120]}", flush=True)
@@ -2394,7 +3033,7 @@ async def _fill_workday(
     # Handle sign-in / guest gate
     print(f"          [Workday] Handling account gate...", flush=True)
     pages_before_gate = len(new_pages) if new_pages is not None else 0
-    await _wd_handle_account_gate(page, email)
+    await _wd_handle_account_gate(page, email, profile)
     # Give any popup opened by the gate click a moment to settle
     await asyncio.sleep(1.5)
 
@@ -2430,45 +3069,82 @@ async def _fill_workday(
     }
 
     async def _detect_step() -> str:
-        """Find the active Workday step from its visible page heading."""
+        """Find the active Workday step from its visible page heading. Returns
+        the RAW heading text (e.g. "Application Questions 2 of 2"), not
+        collapsed to the base step name — callers use _step_base() for that
+        and compare raw text to tell sub-pages of the same step apart."""
         _known = list(step_fns.keys()) + ["Review"]
         try:
             for heading in await apply_page.locator("h1:visible, h2:visible, h3:visible").all():
                 text = (await heading.inner_text()).strip()
                 for known in _known:
                     if text == known or text.startswith(f"{known} "):
-                        return known
+                        return text
             return ""
         except Exception:
             return ""
+
+    def _step_base(text: str) -> str:
+        """Map a raw detected heading (possibly 'X N of M') back to its base
+        step name from step_fns, or '' if it doesn't match any known step."""
+        for known in list(step_fns.keys()) + ["Review"]:
+            if text == known or text.startswith(f"{known} "):
+                return known
+        return ""
 
     # Sequential dispatch — run each step in order, detect page state after each
     step_order = list(step_fns.keys())
     for step_name in step_order:
         fn = step_fns[step_name]
         try:
+            # The create-account gate can appear before ANY step, not just
+            # Voluntary Disclosures — check first, every iteration.
+            if await _wd_create_account_if_needed(apply_page, profile, email):
+                await asyncio.sleep(0.8)
             current = await _detect_step()
-            if current == "Review":
+            if _step_base(current) == "Review":
                 _log.info(f"_fill_workday: reached Review — skipping remaining steps")
                 break
-            if current and current != step_name:
+            if current and _step_base(current) != step_name:
                 _log.info(f"_fill_workday: detected step={current!r}, expected={step_name!r} — skipping")
                 continue
-            _log.info(f"_fill_workday: executing step={step_name!r}")
-            print(f"          [Workday] Step: {step_name}...", flush=True)
-            await fn()
-            await asyncio.sleep(0.8)
-            try:
-                pg = (await apply_page.inner_text("body"))[:200].replace("\n", " ").strip()
-                print(f"          [Workday]   → after step: {pg[:100]}", flush=True)
-            except Exception:
-                pass
-            # Verify page advanced — if still showing same step name, check for hard errors
-            current = await _detect_step()
-            if current == step_name:
-                print(f"          [Workday] ✗ '{step_name}' has validation errors — stopping", flush=True)
-                _log.err(f"_fill_workday: step {step_name!r} validation failed — page did not advance")
-                return f"error: Workday {step_name} validation failed"
+            # Some tenants (e.g. Bank of America) split one logical step
+            # across multiple numbered sub-pages ("Application Questions 1
+            # of 2", "2 of 2") that all collapse to the same base step name.
+            # Re-run the same handler for each sub-page — bounded so a
+            # genuine validation failure (identical heading twice in a row)
+            # still aborts instead of looping forever.
+            _seen_headings: list = []
+            for _subpage in range(6):
+                _log.info(f"_fill_workday: executing step={step_name!r} (page text={current!r})")
+                print(f"          [Workday] Step: {current or step_name}...", flush=True)
+                await fn()
+                await asyncio.sleep(0.8)
+                try:
+                    pg = (await apply_page.inner_text("body"))[:200].replace("\n", " ").strip()
+                    print(f"          [Workday]   → after step: {pg[:100]}", flush=True)
+                except Exception:
+                    pass
+                _seen_headings.append(current)
+                current = await _detect_step()
+                if _step_base(current) != step_name:
+                    # Advanced past this logical step entirely (or reached Review)
+                    break
+                if current in _seen_headings:
+                    # Same exact sub-page heading as a prior iteration — genuinely stuck
+                    print(f"          [Workday] ✗ '{current}' has validation errors — stopping", flush=True)
+                    try:
+                        errs = await apply_page.evaluate("""
+                            () => [...document.querySelectorAll('[data-automation-id="errorMessage"], .css-error, [role="alert"]')]
+                                .map(e => e.textContent.trim()).filter(t => t)
+                        """)
+                        print(f"          [Workday] Validation errors found: {errs}", flush=True)
+                    except Exception as _ee:
+                        print(f"          [Workday] Could not extract validation errors: {_ee}", flush=True)
+                    _log.err(f"_fill_workday: step {current!r} validation failed — page did not advance")
+                    return f"error: Workday {step_name} validation failed"
+                # Different heading, same base step — a new sub-page (e.g. "2 of 2"); loop again
+                print(f"          [Workday]   → advanced to sub-page {current!r}, continuing step {step_name!r}", flush=True)
             _log.ok(f"_fill_workday: step {step_name!r} completed → now on {current!r}")
         except Exception as e:
             print(f"          [Workday] {step_name} step warning: {e}", flush=True)
@@ -2531,6 +3207,26 @@ async def _fill_workday(
             await asyncio.sleep(1.5)
     except Exception as _cc_e:
         print(f"          [Workday] CC-305 handler: {_cc_e}", flush=True)
+
+    if await _wd_create_account_if_needed(apply_page, profile, email):
+        await asyncio.sleep(0.8)
+
+    # ── Optional pause for manual review before submitting ──────────────────
+    # Opt-in only via PAUSE_BEFORE_SUBMIT env var (path to a resume-signal file) —
+    # inert for every normal run.
+    _resume_file = os.environ.get("PAUSE_BEFORE_SUBMIT")
+    if _resume_file:
+        _stop_file = _resume_file + ".stop"
+        print(f"\n      ⏸  PAUSED before submit — review the open browser window.\n"
+              f"         Approve: create the file {_resume_file}\n"
+              f"         Reject:  create the file {_stop_file}\n", flush=True)
+        while not os.path.exists(_resume_file) and not os.path.exists(_stop_file):
+            await asyncio.sleep(2)
+        if os.path.exists(_stop_file):
+            os.remove(_stop_file)
+            return "error: aborted before submit (declined during manual review)"
+        os.remove(_resume_file)
+        print("      ▶  Approved — submitting.\n")
 
     # Final submit
     print(f"          [Workday] Attempting submit...", flush=True)

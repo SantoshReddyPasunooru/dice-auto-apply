@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import re
 import sys
 import time
@@ -1214,6 +1215,23 @@ async def _fill_greenhouse(page: Page, profile: dict, email: str,
     await _fill_all_react_selects(target, profile, job_title, company, email)
     await asyncio.sleep(1)
 
+    # ── Step 6.5: optional pause for manual review before submitting ─────────────
+    # Opt-in only via PAUSE_BEFORE_SUBMIT env var (path to a resume-signal file) —
+    # inert for every normal run, all other companies unaffected.
+    _resume_file = os.environ.get("PAUSE_BEFORE_SUBMIT")
+    if _resume_file:
+        _stop_file = _resume_file + ".stop"
+        print(f"\n      ⏸  PAUSED before submit — review the open browser window.\n"
+              f"         Approve: create the file {_resume_file}\n"
+              f"         Reject:  create the file {_stop_file}\n", flush=True)
+        while not os.path.exists(_resume_file) and not os.path.exists(_stop_file):
+            await asyncio.sleep(2)
+        if os.path.exists(_stop_file):
+            os.remove(_stop_file)
+            return "error: aborted before submit (declined during manual review)"
+        os.remove(_resume_file)
+        print("      ▶  Approved — submitting.\n", flush=True)
+
     # ── Step 7: submit — multi-pass rescue on validation errors ──────────────────
     _log.browser("click", "Submit Application button", result="attempting _gh_submit pass 1")
     status = await _gh_submit(target, outer_page=page, email=email)
@@ -1846,8 +1864,10 @@ async def _fill_all_react_selects(target, profile: dict,
     _cust_all = load_custom_answers()
     _cust = _cust_all.get(email, {})
 
+    print(f"      → [react-select] found {len(react_fields)} fields: {react_fields}", flush=True)
     for field_label in react_fields:
         clean_label = field_label.strip(" *:\n")
+        print(f"      → [react-select] processing '{clean_label[:60]}'", flush=True)
         try:
             # Get all options by clicking the control to open the dropdown
             lbl_el = target.get_by_label(

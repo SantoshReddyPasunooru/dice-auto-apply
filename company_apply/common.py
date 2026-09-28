@@ -480,17 +480,33 @@ async def ashby_list_jobs(page: Page, slug: str) -> list[dict]:
     jobs = []
     seen: set[str] = set()
 
-    # Job cards are <a> tags that contain the title and link to /jobs/{id}
-    for link in await page.locator("a[href*='/jobs/']").all():
+    # Job cards are <a> tags linking to a job detail page. Older Ashby boards
+    # used /jobs/{uuid}; current boards use /{orgSlug}/{uuid} with no "/jobs/"
+    # segment — match by trailing UUID rather than a fixed path shape.
+    _UUID_RE = re.compile(
+        r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE
+    )
+    for link in await page.locator("a").all():
         try:
-            href  = (await link.get_attribute("href") or "").strip()
-            title = (await link.inner_text()).strip()
-            if not href or not title or href in seen or len(title) < 3:
+            href = (await link.get_attribute("href") or "").strip()
+            if not href or not _UUID_RE.search(href):
+                continue
+            title_el = link.locator(".ashby-job-posting-brief-title, h3").first
+            details_el = link.locator(".ashby-job-posting-brief-details, p").first
+            title = (await title_el.inner_text()).strip() if await title_el.count() else ""
+            details = (await details_el.inner_text()).strip() if await details_el.count() else ""
+            if not title:
+                # Fallback for boards with a different layout — first line of link text
+                title = (await link.inner_text()).strip().split("\n")[0].strip()
+            if not title or href in seen or len(title) < 3:
                 continue
             seen.add(href)
             if href.startswith("/"):
                 href = f"https://jobs.ashbyhq.com{href}"
-            jobs.append({"title": title, "location": "", "url": href, "ats": "ashby"})
+            # "Department • Location • Type • Remote/Hybrid" — take the location segment
+            parts = [p.strip() for p in details.split("•")]
+            location = parts[1] if len(parts) > 1 else ""
+            jobs.append({"title": title, "location": location, "url": href, "ats": "ashby"})
         except Exception:
             pass
     return jobs
@@ -555,6 +571,17 @@ _US_STATE_ABBREVS = {
     "nh","nj","nm","ny","nc","nd","oh","ok","or","pa","ri","sc","sd","tn",
     "tx","ut","vt","va","wa","wv","wi","wy","dc",
 }
+_US_STATE_NAMES = {
+    "alabama","alaska","arizona","arkansas","california","colorado","connecticut",
+    "delaware","florida","georgia","hawaii","idaho","illinois","indiana","iowa",
+    "kansas","kentucky","louisiana","maine","maryland","massachusetts","michigan",
+    "minnesota","mississippi","missouri","montana","nebraska","nevada",
+    "new hampshire","new jersey","new mexico","new york","north carolina",
+    "north dakota","ohio","oklahoma","oregon","pennsylvania","rhode island",
+    "south carolina","south dakota","tennessee","texas","utah","vermont",
+    "virginia","washington","west virginia","wisconsin","wyoming",
+    "district of columbia",
+}
 
 # Canadian province/territory abbreviations that overlap with US state detection
 _CA_PROVINCE_ABBREVS = {
@@ -598,8 +625,9 @@ def _is_us_location(loc: str) -> bool:
     if "remote" in l:
         return True
     # "San Francisco, CA" — last comma-token is a US state abbrev
+    # "Bellevue, Washington" — Workday often spells out the full state name
     parts = [p.strip() for p in l.split(",")]
-    if parts[-1] in _US_STATE_ABBREVS:
+    if parts[-1] in _US_STATE_ABBREVS or parts[-1] in _US_STATE_NAMES:
         return True
     # Workday bare city names (no state code, e.g. "San Jose", "San Francisco")
     if l in _US_CITIES:
@@ -1052,11 +1080,36 @@ def answer_for(label: str, profile: dict, email: str) -> str:
         return _ret(first)
     if re.search(r"last.?name|family.?name|surname", l):
         return _ret(last)
-    if re.search(r"^name$|full.?name|your.?name", l):
+    # Guard against matching inside a differently-intentioned field whose
+    # example/placeholder text happens to contain "your name" (e.g. a
+    # LinkedIn URL field with hint text "https://linkedin.com/in/your-name")
+    # — that previously caused the LinkedIn field to get filled with the
+    # candidate's plain name instead of their LinkedIn URL.
+    if re.search(r"^name$|full.?name|your.?name", l) and not re.search(
+        r"linkedin|github|url|website|e\.g\.", l
+    ):
+        return _ret(profile.get("name", ""))
+    if re.search(r"legal.?name", l):
         return _ret(profile.get("name", ""))
 
+    # ── Employment history (e.g. Lyft's "Company name" / "Title" / start-date fields) ──
+    if re.search(r"company\s*name", l):
+        return _ret(profile.get("current_company", ""))
+    if re.search(r"^title\*?$", l):
+        return _ret(profile.get("current_title", ""))
+    if re.search(r"^start date month\*?$", l):
+        return _ret(profile.get("current_job_start_month", ""))
+    if re.search(r"^start date year\*?$", l):
+        return _ret(profile.get("current_job_start_year", ""))
+    if re.search(r"relocat", l):
+        return _ret("Yes")
+
     # ── Contact ──
-    if "email" in l:
+    # Guard: "your primary college/university/school email address" contains
+    # "email" but is asking about the school, not requesting the candidate's
+    # personal email — previously this wrongly returned the personal email
+    # address into a school-name field.
+    if "email" in l and not re.search(r"school|college|univers|institution", l):
         return _ret(email)
     if re.search(r"phone|mobile|cell|tel", l):
         return _ret(profile.get("phone", ""))
@@ -1097,7 +1150,7 @@ def answer_for(label: str, profile: dict, email: str) -> str:
     ):
         return _ret("United States")
     if re.search(r"zip|postal", l):
-        return _ret("")
+        return _ret(profile.get("zip_code", ""))
 
     # ── Education ──
     if re.search(r"^school$|^university$|^college$|^institution$|school.*name|university.*name|"
@@ -1130,18 +1183,25 @@ def answer_for(label: str, profile: dict, email: str) -> str:
     if re.search(r"remote|onsite|hybrid|work.*type|work.*arrangement|preferred.*work", l):
         return _ret(profile.get("preferred_work", "Any"))
 
-    # ── Disability — hardcoded: decline to self-identify ──
+    # ── Disability — defaults to decline unless the profile states otherwise ──
     if re.search(r"disabilit", l):
-        return _ret("I don't wish to answer")
+        return _ret(profile.get("disability_status", "I don't wish to answer"))
 
     # ── Veteran — hardcoded to exact Greenhouse option text ──
     if re.search(r"veteran", l):
         return _ret("I am not a protected veteran")
 
     # ── EEO / demographic ──────────────────────────────────────────────────────
+    # NOTE: check "transgender" and "hispanic/latino" BEFORE the generic
+    # gender/race patterns below — "transgender" contains the substring
+    # "gender", so the broad gender pattern would otherwise misfire on it.
+    if re.search(r"transgender", l):
+        return _ret(profile.get("is_transgender", "No"))
+    if re.search(r"hispanic|latino|latina|latinx", l):
+        return _ret(profile.get("is_hispanic_or_latino", "No"))
     if re.search(r"\brace\b|ethnicity|racial", l):
         return _ret(profile.get("race", ""))
-    if re.search(r"gender|eeo|diversity", l):
+    if re.search(r"\bgender\b|eeo|diversity", l):
         return _ret(profile.get("gender", ""))
 
     # ── Cover letter / additional — skip ──
@@ -1747,6 +1807,16 @@ async def _collect_form_answers(target, profile: dict, email: str,
             # Auto-accept privacy / policy / consent / attestation checkboxes
             if any(w in norm for w in ("privacy", "policy", "consent", "agree", "terms", "attestation", "acknowledge")):
                 result[norm] = "yes"
+                continue
+            # "I decline to answer the following [EEO] questions" opt-out
+            # checkbox — never check this. We always want the candidate's
+            # real EEO answers (gender/race/veteran, filled from profile
+            # elsewhere) submitted, not declined. Ollama previously answered
+            # this backwards (said to check it), which would contradict the
+            # real answers being filled in right below it.
+            if "decline" in norm and ("answer" in norm or "question" in norm):
+                result[norm] = "no"
+                print(f"  [rule] '{label}' → 'no'  [never decline EEO questions]")
                 continue
             if norm in saved:
                 print(f"  [saved] '{label}' → {saved[norm]!r}  [checkbox]")

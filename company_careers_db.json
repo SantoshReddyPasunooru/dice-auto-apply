@@ -1,5 +1,45 @@
 {
   "_note": "Add companies with: python company_apply.py --add | Verify slugs at boards.greenhouse.io/{slug} or jobs.lever.co/{slug}",
+  "bofa": {
+    "name": "Bank of America",
+    "ats": "workday",
+    "tenant": "ghr",
+    "shard": 1,
+    "portal": "lateral-us",
+    "careers_url": "https://ghr.wd1.myworkdayjobs.com/en-US/lateral-us"
+  },
+  "tmobile": {
+    "name": "T-Mobile",
+    "ats": "workday",
+    "tenant": "tmobile",
+    "shard": 1,
+    "portal": "External",
+    "careers_url": "https://tmobile.wd1.myworkdayjobs.com/en-US/External"
+  },
+  "doordash": {
+    "name": "DoorDash",
+    "ats": "greenhouse",
+    "slug": "doordashusa",
+    "careers_url": "https://job-boards.greenhouse.io/doordashusa"
+  },
+  "janestreet": {
+    "name": "Jane Street",
+    "ats": "greenhouse",
+    "slug": "janestreet",
+    "careers_url": "https://job-boards.greenhouse.io/janestreet"
+  },
+  "apple": {
+    "name": "Apple (semi auto)",
+    "ats": "apple",
+    "slug": "apple",
+    "careers_url": "https://jobs.apple.com"
+  },
+  "superhuman": {
+    "name": "Superhuman",
+    "ats": "ashby",
+    "slug": "Superhuman%20Platform%20Inc",
+    "careers_url": "https://jobs.ashbyhq.com/Superhuman%20Platform%20Inc"
+  },
   "anthropic": {
     "name": "Anthropic",
     "ats": "greenhouse",

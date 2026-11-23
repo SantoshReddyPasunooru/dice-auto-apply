@@ -16,6 +16,9 @@ from email.mime.application import MIMEApplication
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from pathlib import Path
+from automation.shared.paths import DATA_DIR
+
+from automation.shared.recruiter_db import recruiter_db
 
 SCOPES = [
     "https://www.googleapis.com/auth/gmail.send",
@@ -23,10 +26,11 @@ SCOPES = [
     "https://www.googleapis.com/auth/gmail.modify",   # needed for archive/labels/mark-read
 ]
 
-CREDS_PATH   = Path(__file__).parent / "gmail_credentials.json"
-RESUMES_JSON = Path(__file__).parent / "resumes.json"
+CREDS_PATH   = DATA_DIR / "gmail_credentials.json"
+RESUMES_JSON = DATA_DIR / "resumes.json"
 
-SENT_CSV_HEADERS = ["timestamp", "to_email", "job_title", "company", "job_url", "resume_used"]
+SENT_CSV_HEADERS = ["timestamp", "to_email", "job_title", "company", "job_url",
+                    "job_description", "resume_used"]
 
 _STOPWORDS = {"a","an","the","for","at","in","of","and","or","with","to",
               "is","be","as","on","by","from","this","that","are","was"}
@@ -98,10 +102,23 @@ class GmailSender:
 
         try:
             with open(self.sent_csv, "r", encoding="utf-8") as f:
-                for row in csv.DictReader(f):
-                    email = row.get("to_email", "").strip().lower()
-                    if email:
-                        self.sent_emails.add(email)
+                reader = csv.DictReader(f)
+                rows = list(reader)
+                existing_headers = reader.fieldnames or []
+            for row in rows:
+                email = row.get("to_email", "").strip().lower()
+                if email:
+                    self.sent_emails.add(email)
+
+            # Migrate older files (missing job_description, etc.) in place —
+            # new columns backfilled blank for old rows — so appends below
+            # don't silently misalign against a stale header line.
+            if existing_headers != SENT_CSV_HEADERS:
+                with open(self.sent_csv, "w", newline="", encoding="utf-8") as f:
+                    w = csv.DictWriter(f, fieldnames=SENT_CSV_HEADERS, extrasaction="ignore")
+                    w.writeheader()
+                    for row in rows:
+                        w.writerow({k: row.get(k, "") for k in SENT_CSV_HEADERS})
         except Exception:
             pass
 
@@ -148,7 +165,14 @@ class GmailSender:
                         print(f"  │  IMPORTANT: sign in as  >>>  {self.sender_email}  <<<")
                         print(f"  └─ Opening browser now...\n")
                         flow  = InstalledAppFlow.from_client_secrets_file(str(CREDS_PATH), SCOPES)
-                        creds = flow.run_local_server(port=0)
+                        creds = flow.run_local_server(
+                            port=0,
+                            open_browser=False,
+                            authorization_prompt_message="GMAIL_AUTH_URL={url}",
+                            timeout_seconds=300,
+                            access_type="offline",
+                            prompt="consent",
+                        )
                     self.token_path.write_text(creds.to_json())
 
                 svc = build("gmail", "v1", credentials=creds)
@@ -211,7 +235,7 @@ class GmailSender:
         if not master or not jd_text or master.suffix.lower() != ".docx":
             return master
         try:
-            from resume_tailor import tailor_resume
+            from automation.resume.tailor import tailor_resume
             return tailor_resume(master, jd_text, output_dir=self._resume_folder)
         except Exception as e:
             print(f"  [Tailor] Error — falling back to untailored resume: {e}")
@@ -220,18 +244,23 @@ class GmailSender:
     # ── Internal helpers ──────────────────────────────────────────────────────
 
     def _log_sent(self, to_email: str, job_title: str, company: str,
-                  job_url: str, resume_label: str = ""):
+                  job_url: str, resume_label: str = "", channel: str = "",
+                  job_description: str = ""):
         self.sent_emails.add(to_email.lower())
         if self.sent_csv:
             with open(self.sent_csv, "a", newline="", encoding="utf-8") as f:
                 csv.DictWriter(f, fieldnames=SENT_CSV_HEADERS).writerow({
-                    "timestamp":   datetime.now().isoformat(timespec="seconds"),
-                    "to_email":    to_email,
-                    "job_title":   job_title,
-                    "company":     company,
-                    "job_url":     job_url,
-                    "resume_used": resume_label,
+                    "timestamp":       datetime.now().isoformat(timespec="seconds"),
+                    "to_email":        to_email,
+                    "job_title":       job_title,
+                    "company":         company,
+                    "job_url":         job_url,
+                    "job_description": job_description,
+                    "resume_used":     resume_label,
                 })
+        # Cross-profile guardrail: record the send in the shared recruiter DB so
+        # every OTHER sender profile also refuses to re-contact this address.
+        recruiter_db.mark_contacted(to_email, channel=channel, company=company)
 
     @staticmethod
     def _attach_resume(msg: MIMEMultipart, resume: Path):
@@ -340,6 +369,10 @@ class GmailSender:
         """Dice outreach email with best-matching resume."""
         if to.lower() in self.sent_emails:
             return False
+        if recruiter_db.was_contacted(to):
+            print(f"      → [Gmail] Skipping {to} — already contacted from another profile.")
+            self.sent_emails.add(to.lower())
+            return False
         try:
             svc = self.get_service()
             if not svc:
@@ -347,7 +380,7 @@ class GmailSender:
             # Load profile data for this sender so bullets use real info
             profile_data: dict = {}
             try:
-                profiles_path = Path(__file__).parent / "profiles.json"
+                profiles_path = DATA_DIR / "profiles.json"
                 if profiles_path.exists():
                     profile_data = json.loads(profiles_path.read_text()).get(
                         self.sender_email, {}
@@ -359,7 +392,7 @@ class GmailSender:
             raw    = base64.urlsafe_b64encode(msg.as_bytes()).decode()
             svc.users().messages().send(userId="me", body={"raw": raw}).execute()
             label  = resume.name if resume else "none"
-            self._log_sent(to, job_title, company, job_url, label)
+            self._log_sent(to, job_title, company, job_url, label, channel="dice_email")
             if resume:
                 print(f"      → [Gmail] Resume attached: {resume.name}")
             return True
@@ -368,9 +401,21 @@ class GmailSender:
             return False
 
     def send_cold_email(self, to: str, subject: str, body: str,
-                        resume: Path | None, source: str = "linkedin") -> bool:
-        """LinkedIn / cold outreach email."""
+                        resume: Path | None, source: str = "linkedin",
+                        company: str = "", job_url: str = "",
+                        jd_snippet: str = "") -> bool:
+        """
+        LinkedIn / cold outreach email. `source` is the channel label used for
+        recruiter_db bookkeeping (e.g. "linkedin"); `job_url` and `jd_snippet`
+        are logged into sent_emails.csv so a later look at the CSV shows
+        exactly which post/role an email was about, not just the (sometimes
+        ambiguous) extracted title.
+        """
         if to.lower() in self.sent_emails:
+            return False
+        if recruiter_db.was_contacted(to):
+            print(f"      → [Gmail] Skipping {to} — already contacted from another profile.")
+            self.sent_emails.add(to.lower())
             return False
         try:
             svc = self.get_service()
@@ -379,7 +424,9 @@ class GmailSender:
             msg = self._compose_cold_msg(to, self.sender_email, subject, body, resume)
             raw = base64.urlsafe_b64encode(msg.as_bytes()).decode()
             svc.users().messages().send(userId="me", body={"raw": raw}).execute()
-            self._log_sent(to, subject, source, "", resume.name if resume else "none")
+            self._log_sent(to, subject, company, job_url,
+                          resume.name if resume else "none",
+                          channel=source, job_description=jd_snippet)
             return True
         except Exception as e:
             print(f"      → [Gmail] cold email error: {e}")

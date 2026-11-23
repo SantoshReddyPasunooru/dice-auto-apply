@@ -19,6 +19,7 @@ import pytest
 from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent))
+sys.path.insert(0, str(pathlib.Path(__file__).parent.parent.parent))
 import dashboard
 from dashboard import (
     _parse_ts, _sort_rows, _status_markup, _log_markup,
@@ -970,7 +971,7 @@ class TestFilterFlagBuilding:
         assert "--posted-days" in flags
 
     def test_command_built_per_company(self):
-        base = ["python", "company_apply.py", "--profile", "u@x.com"]
+        base = ["python", "automation.company.py", "--profile", "u@x.com"]
         companies = ["Airbnb", "Stripe"]
         flags = self._build_flags(title="ml")
         cmds = [base + ["--company", co] + flags for co in companies]
@@ -981,16 +982,16 @@ class TestFilterFlagBuilding:
 
     def test_python_unbuffered_flag_inserted(self):
         import sys
-        base = [sys.executable, "company_apply.py"]
+        base = [sys.executable, "automation.company.py"]
         c = list(base)
         if c[0] == sys.executable and len(c) > 1 and c[1] != "-u":
             c = [c[0], "-u"] + c[1:]
         assert c[1] == "-u"
-        assert c[2] == "company_apply.py"
+        assert c[2] == "automation.company.py"
 
     def test_unbuffered_not_doubled(self):
         import sys
-        base = [sys.executable, "-u", "company_apply.py"]
+        base = [sys.executable, "-u", "automation.company.py"]
         c = list(base)
         if c[0] == sys.executable and len(c) > 1 and c[1] != "-u":
             c = [c[0], "-u"] + c[1:]

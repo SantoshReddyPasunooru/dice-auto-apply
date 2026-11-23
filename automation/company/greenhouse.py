@@ -5,17 +5,12 @@ import re
 import sys
 import time
 from pathlib import Path
+from automation.shared.paths import LOG_DIR
 from typing import Optional
 
 from playwright.async_api import Page, Frame, BrowserContext
 
-try:
-    from apply_logger import log as _log
-except ImportError:
-    import sys as _sys
-    from pathlib import Path as _Path
-    _sys.path.insert(0, str(_Path(__file__).parent.parent))
-    from apply_logger import log as _log
+from automation.shared.apply_logger import log as _log
 
 # ── Imports from sibling modules ────────────────────────────────────────────────
 from .common import (
@@ -870,7 +865,7 @@ async def _fill_location_city(target, city: str, page=None):
             print(f"      → [Location] field value after selection: {filled!r}")
         else:
             try:
-                shot_path = str(_HERE / "debug_location.png")
+                shot_path = str(LOG_DIR / "debug_location.png")
                 await target.screenshot(path=shot_path)
                 print(f"      → [Location] field still empty — screenshot: {shot_path}")
             except Exception:
@@ -950,7 +945,7 @@ async def _fill_location_city(target, city: str, page=None):
     if not found:
         print(f"      → [Location] field not found — taking debug screenshot")
         try:
-            shot_path = str(_HERE / "debug_location_notfound.png")
+            shot_path = str(LOG_DIR / "debug_location_notfound.png")
             await target.screenshot(path=shot_path)
             print(f"      → screenshot: {shot_path}")
         except Exception:

@@ -8,18 +8,18 @@ import json
 import re
 from datetime import datetime
 from pathlib import Path
+from automation.shared.paths import DATA_DIR
 from urllib.parse import quote_plus
 
 from playwright.async_api import Page, async_playwright
 
-from company_apply.common import answer_for
-from job_eligibility import early_career_rejection_reason
-from apply_logger import log as _log
+from automation.company.common import answer_for
+from automation.shared.job_eligibility import early_career_rejection_reason
+from automation.shared.apply_logger import log as _log
 
-HERE = Path(__file__).parent
-PROFILES = HERE / "profiles.json"
-RESUMES = HERE / "resumes"
-APPLIED = HERE / "linkedin_applied_jobs.csv"
+PROFILES = DATA_DIR / "profiles.json"
+RESUMES = DATA_DIR / "resumes"
+APPLIED = DATA_DIR / "linkedin_applied_jobs.csv"
 CHROME = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
 
 KEYWORDS = (
@@ -134,19 +134,19 @@ async def fill_external(page: Page, profile: dict, resume: Path | None, title: s
     _log.nav(page.url, status="external", title=f"external ATS page for {title!r}")
     if "myworkdayjobs.com" in url:
         _log.var("ats_branch", "Workday", note=url)
-        from company_apply.workday import _fill_workday
+        from automation.company.workday import _fill_workday
         return await _fill_workday(page, profile, profile["email"], resume, "LinkedIn external", new_pages=[])
     if "greenhouse.io" in url:
         _log.var("ats_branch", "Greenhouse", note=url)
-        from company_apply.greenhouse import _fill_greenhouse
+        from automation.company.greenhouse import _fill_greenhouse
         return await _fill_greenhouse(page, profile, profile["email"], resume, title, "LinkedIn")
     if "lever.co" in url:
         _log.var("ats_branch", "Lever", note=url)
-        from company_apply.lever import _fill_lever
+        from automation.company.lever import _fill_lever
         return await _fill_lever(page, profile, profile["email"], resume)
     if "ashbyhq.com" in url:
         _log.var("ats_branch", "Ashby", note=url)
-        from company_apply.ashby import _fill_ashby
+        from automation.company.ashby import _fill_ashby
         return await _fill_ashby(page, profile, profile["email"], resume)
     _log.var("ats_branch", "generic/unknown", note=url)
     if resume and await page.locator("input[type=file]").count():
@@ -317,7 +317,7 @@ async def run(args) -> None:
         context = await playwright.chromium.launch_persistent_context(str(session_dir(args.profile)), **options)
         page = await context.new_page()
         jobs = await collect_jobs(page, keywords)
-        eligible = [job for job in jobs if not early_career_rejection_reason(job["title"], "", min(4, args.max_required_years), levels)]
+        eligible = [job for job in jobs if not early_career_rejection_reason(job["title"], "", max(0, args.max_required_years), levels)]
         _log.var("total_jobs_found", len(jobs))
         _log.var("total_eligible", len(eligible))
         print(f"Found {len(jobs)} related jobs; {len(eligible)} eligible.", flush=True)

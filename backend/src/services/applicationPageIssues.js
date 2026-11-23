@@ -1,0 +1,5 @@
+import {getDb} from '../db/database.js';
+function db(){const d=getDb();d.exec('CREATE TABLE IF NOT EXISTS application_page_issues(run_id INTEGER PRIMARY KEY,page_key TEXT,issues TEXT);CREATE TABLE IF NOT EXISTS application_page_observations(run_id INTEGER PRIMARY KEY,page_key TEXT)');return d;}
+export function setPageIssues(id,key,issues){db().prepare('INSERT INTO application_page_issues VALUES (?,?,?) ON CONFLICT(run_id) DO UPDATE SET page_key=excluded.page_key,issues=excluded.issues').run(id,key,JSON.stringify(issues));}
+export function observePageKey(id,key){if(key)db().prepare('INSERT INTO application_page_observations VALUES (?,?) ON CONFLICT(run_id) DO UPDATE SET page_key=excluded.page_key').run(id,key);}
+export function pageIssues(id){const d=db(),row=d.prepare('SELECT * FROM application_page_issues WHERE run_id=?').get(id),observation=d.prepare('SELECT page_key FROM application_page_observations WHERE run_id=?').get(id);return {changed:Boolean(row && observation && row.page_key!==observation.page_key),issues:row && (!observation || row.page_key===observation.page_key)?JSON.parse(row.issues):[]};}

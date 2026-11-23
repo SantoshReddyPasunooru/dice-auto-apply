@@ -1,5 +1,46 @@
 # Dice Auto Apply + LinkedIn Recruiter Outreach
 
+The dashboard is a React app. The API is a Node server. Browser automation stays in the Python workers, and the API starts those workers.
+
+```bash
+npm run dev --prefix backend    # http://localhost:4000
+npm run dev --prefix frontend   # http://localhost:5173
+```
+
+## Project layout
+
+```
+frontend/            React dashboard (Vite)
+  src/api/           REST client
+  src/components/    ui/, layout/, features/
+  src/pages/         one page per automation
+backend/             Node API (Express)
+  src/controllers/   HTTP handlers
+  src/services/      business logic; starts the Python workers
+  src/models/        SQLite access
+  src/db/            schema and migrations
+  test/              node --test suites
+automation/          Python browser workers (run as modules from the project root)
+  dice/              Dice Easy Apply            python -m automation.dice.main
+  company/           company career sites       python -m automation.company
+                     (greenhouse, workday, lever, ashby, microsoft, apple, oracle_hcm)
+  linkedin/          apply.py, outreach.py      python -m automation.linkedin.outreach
+  handshake/         Handshake apply            python -m automation.handshake.apply
+  gmail/             sender.py, monitor.py      python -m automation.gmail.monitor
+  resume/            tailor.py, skills.py
+  shared/            paths.py, apply_logger.py, recruiter_db.py, job_eligibility.py
+config/              reference data kept in git (company DB, custom answers, filters)
+data/                machine-local and gitignored: profiles, credentials, job history,
+                     user-data/<uid>/, resumes/, logs/, browser_profiles/, backups/
+tests/               Python tests              python -m pytest tests
+scripts/             maintenance scripts
+legacy/              retired Flask/Textual dashboards and the old single-file company_apply.py
+```
+
+SQLite lives at `backend/data/app.db`. Profiles, jobs, and recruiters are loaded from the JSON and CSV files under `data/`, so the Python workers keep writing those files. Every Python path is defined once in `automation/shared/paths.py`.
+
+---
+
 Two automation tools that work independently or together:
 
 - **Dice Apply** — automatically applies to Easy Apply jobs on Dice.com
@@ -37,10 +78,10 @@ ollama pull gemma2:2b
 | File | Purpose | Gitignored |
 |------|---------|-----------|
 | `.env` | Dice credentials, search settings | ✓ |
-| `profiles.json` | Sender profiles (name, email, skills, work auth) | ✓ |
-| `resumes.json` | Maps email → resume folder + default resume | ✓ |
-| `gmail_credentials.json` | Gmail OAuth app credentials from Google Cloud | ✓ |
-| `linkedin_config.json` | LinkedIn search keywords per profile | ✓ |
+| `data/profiles.json` | Sender profiles (name, email, skills, work auth) | ✓ |
+| `data/resumes.json` | Maps email → resume folder + default resume | ✓ |
+| `data/gmail_credentials.json` | Gmail OAuth app credentials from Google Cloud | ✓ |
+| `data/linkedin_config.json` | LinkedIn search keywords per profile | ✓ |
 
 ---
 
@@ -67,7 +108,7 @@ SENDER_NAME=Your Full Name
 
 `POSTED_DATE` options: `ONE` (today) · `THREE` · `SEVEN` · `THIRTY` · `` (any time)
 
-**2. Set up sender profiles** (`profiles.json`):
+**2. Set up sender profiles** (`data/profiles.json`):
 
 ```json
 {
@@ -83,7 +124,7 @@ SENDER_NAME=Your Full Name
 }
 ```
 
-**3. Set up resumes** (`resumes.json`):
+**3. Set up resumes** (`data/resumes.json`):
 
 ```json
 {
@@ -94,15 +135,15 @@ SENDER_NAME=Your Full Name
 }
 ```
 
-**4. Gmail OAuth** — place `gmail_credentials.json` (downloaded from Google Cloud Console) in the project folder. Auth runs automatically on first email send.
+**4. Gmail OAuth** — place `gmail_credentials.json` (downloaded from Google Cloud Console) in `data/`. Auth runs automatically on first email send.
 
 ### Run
 
 ```bash
-python main.py
+python -m automation.dice.main
 ```
 
-The browser opens visibly. The script logs in, searches Dice, and applies to each job. Results are saved to `applied_jobs.csv`.
+The browser opens visibly. The script logs in, searches Dice, and applies to each job. Results are saved to `~/.dice-playwright-profile-{email}/applied_jobs.csv`.
 
 ### Console Output
 
@@ -115,7 +156,7 @@ Applying to: Senior Gen AI Engineer @ Acme Corp...
 
 ### Multi-profile Dice Apply
 
-To run Dice apply for a different profile, set `DICE_EMAIL` / `DICE_PASSWORD` in `.env` for that profile and run `python main.py` again.
+To run Dice apply for a different profile, set `DICE_EMAIL` / `DICE_PASSWORD` in `.env` for that profile and run `python -m automation.dice.main` again.
 
 ---
 
@@ -129,10 +170,10 @@ Searches LinkedIn posts for recruiter job postings matching your keywords (OPT, 
 
 ```bash
 # Configure all profiles at once (recommended)
-python linkedin_outreach.py --setup-all
+python -m automation.linkedin.outreach --setup-all
 
 # Or configure one profile
-python linkedin_outreach.py --setup --profile your@gmail.com
+python -m automation.linkedin.outreach --setup --profile your@gmail.com
 ```
 
 You'll be asked for:
@@ -144,7 +185,7 @@ You'll be asked for:
 **Step 2 — Log in to LinkedIn:**
 
 ```bash
-python linkedin_outreach.py --login --profile your@gmail.com
+python -m automation.linkedin.outreach --login --profile your@gmail.com
 ```
 
 A browser window opens — log in to LinkedIn, then press Enter in the terminal. Your session is saved so you never need to log in again (until the session expires).
@@ -155,13 +196,13 @@ Repeat Step 2 for each profile.
 
 ```bash
 # Run one profile
-python linkedin_outreach.py --profile yagneshreddypasunooru@gmail.com
+python -m automation.linkedin.outreach --profile yagneshreddypasunooru@gmail.com
 
 # Run all profiles one after another
-python linkedin_outreach.py --all
+python -m automation.linkedin.outreach --all
 
 # Run all profiles simultaneously (parallel)
-python linkedin_outreach.py --parallel
+python -m automation.linkedin.outreach --parallel
 ```
 
 ### Console Output (parallel example)
@@ -180,7 +221,7 @@ python linkedin_outreach.py --parallel
 ### Check Status
 
 ```bash
-python linkedin_outreach.py --list
+python -m automation.linkedin.outreach --list
 ```
 
 Shows each profile's LinkedIn session status, Gmail token status, and configured keywords.
@@ -203,7 +244,7 @@ Shows each profile's LinkedIn session status, Gmail token status, and configured
 
 | File | What's tracked |
 |------|---------------|
-| `applied_jobs.csv` | Every Dice application attempt with status |
+| `~/.dice-playwright-profile-{email}/applied_jobs.csv` | Every Dice application attempt with status |
 | `~/.dice-playwright-profile-{email}/sent_emails.csv` | Every LinkedIn email sent per profile |
 
 Both files prevent duplicates — jobs and recruiters already contacted are automatically skipped on subsequent runs.

@@ -4,8 +4,9 @@ Tests for US/Canada location detection in company_apply.py and dashboard.py.
 import pytest
 import sys, pathlib
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent))
+sys.path.insert(0, str(pathlib.Path(__file__).parent.parent.parent))
 
-from company_apply import _is_canada_location, _is_us_location
+from automation.company import _is_canada_location, _is_us_location
 
 
 # ── Canada detection ──────────────────────────────────────────────────────────

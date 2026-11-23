@@ -8,7 +8,12 @@ import pathlib
 import pytest
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent))
-from job_eligibility import early_career_rejection_reason
+from automation.shared.job_eligibility import (
+    allowed_required_years,
+    dice_rejection_reason,
+    early_career_rejection_reason,
+    excluded_word_reason,
+)
 
 
 class TestNoneAndEmptyInputs:
@@ -28,58 +33,76 @@ class TestNoneAndEmptyInputs:
 
 
 class TestLevelFiltering:
-    def test_senior_blocked_when_not_in_allowed(self):
-        reason = early_career_rejection_reason(
-            "Senior Software Engineer", allowed_levels=["entry", "mid"]
-        )
-        assert reason is not None
-        assert "senior" in reason
+    def test_senior_is_not_a_title_level_filter(self):
+        assert early_career_rejection_reason(
+            "Senior Software Engineer", allowed_levels=[]
+        ) is None
 
-    def test_staff_blocked_when_not_in_allowed(self):
-        reason = early_career_rejection_reason(
-            "Staff Engineer", allowed_levels=["entry"]
-        )
-        assert reason is not None
-        assert "staff" in reason
+    def test_junior_is_not_a_title_level_filter(self):
+        assert early_career_rejection_reason(
+            "Junior Forward Deployed Engineer", allowed_levels=[]
+        ) is None
 
-    def test_senior_allowed_when_in_list(self):
-        reason = early_career_rejection_reason(
-            "Senior Software Engineer", allowed_levels=["senior", "mid"]
-        )
-        assert reason is None
+    def test_staff_blocked_when_not_selected(self):
+        reason = early_career_rejection_reason("Staff Engineer", allowed_levels=[])
+        assert reason == "staff level not selected"
 
-    def test_junior_expands_to_entry_new_grad_early_career(self):
-        # Passing "junior" in allowed_levels should also allow "entry" titles
-        reason = early_career_rejection_reason(
-            "Entry Level Developer", allowed_levels=["junior"]
-        )
-        assert reason is None
+    def test_lead_blocked_when_not_selected(self):
+        reason = early_career_rejection_reason("Lead React Developer", allowed_levels=[])
+        assert reason == "lead level not selected"
 
-    def test_no_level_filter_allows_senior(self):
-        # allowed_levels=None means no level restriction — senior should pass
+    def test_architect_blocked_when_not_selected(self):
         reason = early_career_rejection_reason(
-            "Senior Software Engineer", allowed_levels=None
+            "AI Architect - Retail Domain", allowed_levels=["staff"]
         )
-        assert reason is None
+        assert reason == "architect level not selected"
+
+    def test_principal_is_not_a_title_level_filter(self):
+        assert early_career_rejection_reason(
+            "Principal AI/ML Engineer", allowed_levels=[]
+        ) is None
+
+    def test_staff_allowed_when_selected(self):
+        assert early_career_rejection_reason(
+            "Staff Engineer", allowed_levels=["staff"]
+        ) is None
+
+    def test_architect_allowed_when_selected(self):
+        assert early_career_rejection_reason(
+            "AI Architect", allowed_levels=["architect"]
+        ) is None
 
     def test_no_level_filter_allows_staff(self):
-        reason = early_career_rejection_reason(
+        assert early_career_rejection_reason(
             "Staff Engineer", allowed_levels=None
+        ) is None
+
+    def test_title_with_no_level_keyword_passes(self):
+        assert early_career_rejection_reason(
+            "Software Engineer", allowed_levels=[]
+        ) is None
+
+
+class TestAllowedRequiredYears:
+    def test_four_year_resume_may_apply_to_six(self):
+        assert allowed_required_years(4) == 6
+
+    def test_six_year_requirement_passes_for_four_year_resume(self):
+        reason = early_career_rejection_reason(
+            "Software Engineer",
+            "Minimum 6 years of experience required.",
+            max_required_years=allowed_required_years(4),
         )
         assert reason is None
 
-    def test_intern_title_blocked_when_not_allowed(self):
+    def test_seven_year_requirement_still_blocked(self):
         reason = early_career_rejection_reason(
-            "Software Engineering Intern", allowed_levels=["entry", "mid"]
+            "Software Engineer",
+            "Minimum 7 years of experience required.",
+            max_required_years=allowed_required_years(4),
         )
         assert reason is not None
-        assert "intern" in reason
-
-    def test_title_with_no_level_keyword_passes_any_filter(self):
-        reason = early_career_rejection_reason(
-            "Software Engineer", allowed_levels=["entry"]
-        )
-        assert reason is None
+        assert "7" in reason
 
 
 class TestYearsFiltering:
@@ -113,13 +136,13 @@ class TestYearsFiltering:
         assert "7" in reason
 
     def test_years_in_title_plus_years_in_desc(self):
-        # Level filter fires first on title if allowed_levels is set
         desc = "10 years experience minimum."
         reason = early_career_rejection_reason(
             "Senior Software Engineer", desc,
-            max_required_years=4, allowed_levels=["entry"]
+            max_required_years=4, allowed_levels=[],
         )
-        assert reason is not None  # blocked by level, not years
+        assert reason is not None
+        assert "10" in reason
 
 
 class TestNoLevelFilterYearsOnly:
@@ -138,3 +161,36 @@ class TestNoLevelFilterYearsOnly:
             "Staff Engineer", desc, max_required_years=4, allowed_levels=None
         )
         assert reason is None
+
+
+class TestExcludeWords:
+    def test_whole_word_in_title(self):
+        assert excluded_word_reason("Senior iOS Engineer", ["ios", "pega"]) == "excluded: ios"
+
+    def test_ignores_partial_word(self):
+        assert excluded_word_reason("GenAI Engineer", ["ai"]) is None
+
+    def test_description_match_is_case_insensitive(self):
+        assert excluded_word_reason("Engineer\nMust know PEGA", ["pega"]) == "excluded: pega"
+
+    def test_empty_list_never_excludes(self):
+        assert excluded_word_reason("iOS Engineer", []) is None
+
+
+class TestDiceRejectionOrder:
+    def test_exclude_wins_before_level(self):
+        reason = dice_rejection_reason(
+            "Senior iOS Engineer",
+            exclude_words=["ios"],
+            allowed_levels=["entry"],
+        )
+        assert reason == "excluded: ios"
+
+    def test_clearance_wins_before_years(self):
+        reason = dice_rejection_reason(
+            "Software Engineer",
+            "Must hold an active TS/SCI clearance. 10 years of experience required.",
+            allowed_levels=None,
+            max_required_years=4,
+        )
+        assert reason == "requires security clearance"

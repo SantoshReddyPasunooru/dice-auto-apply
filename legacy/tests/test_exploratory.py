@@ -11,6 +11,7 @@ formal spec might not anticipate.  Organised into:
 import csv, sys, pathlib, random, string
 from datetime import datetime, timedelta
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent))
+sys.path.insert(0, str(pathlib.Path(__file__).parent.parent.parent))
 
 import dashboard
 from dashboard import (

@@ -5,9 +5,9 @@ Searches LinkedIn posts for job opportunities (OPT / W2 / C2C / etc.),
 extracts recruiter email addresses, and sends cold outreach emails via Gmail.
 
 Commands:
-  python linkedin_outreach.py            — run with saved config
-  python linkedin_outreach.py --setup    — (re)configure search settings
-  python linkedin_outreach.py --login    — open browser to log in to LinkedIn once
+  python -m automation.linkedin.outreach            — run with saved config
+  python -m automation.linkedin.outreach --setup    — (re)configure search settings
+  python -m automation.linkedin.outreach --login    — open browser to log in to LinkedIn once
 """
 
 import asyncio
@@ -16,23 +16,25 @@ import os
 import random
 import re
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
+from automation.shared.paths import DATA_DIR, LOG_DIR
 
 from dotenv import load_dotenv
 from playwright.async_api import async_playwright, Page, BrowserContext
 
-import gmail_sender
-from recruiter_db import recruiter_db
+from automation.gmail import sender as gmail_sender
+from automation.shared.recruiter_db import recruiter_db
+from automation.resume.skills import get_resume_keywords, resume_match_score
 
 load_dotenv()
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
 
-_HERE          = Path(__file__).parent
-LI_CONFIG_FILE = _HERE / "linkedin_config.json"
-PROFILES_JSON  = _HERE / "profiles.json"
-RESUMES_JSON   = _HERE / "resumes.json"
+LI_CONFIG_FILE = DATA_DIR / "linkedin_config.json"
+PROFILES_JSON  = DATA_DIR / "profiles.json"
+RESUMES_JSON   = DATA_DIR / "resumes.json"
 
 OLLAMA_MODEL   = "gemma2:2b"
 
@@ -260,7 +262,7 @@ async def launch_li_session(pw, session_dir: Path) -> tuple[BrowserContext, Page
         # Derive email from dir name for a helpful message
         dir_stem = session_dir.name.replace(".dice-playwright-profile-", "").replace("_gmail_com", "@gmail.com").replace("_", ".")
         print(f"  ✗ No LinkedIn session found for {dir_stem}")
-        print(f"  Run:  python linkedin_outreach.py --login --profile {dir_stem}\n")
+        print(f"  Run:  python -m automation.linkedin.outreach --login --profile {dir_stem}\n")
         raise RuntimeError(f"No LinkedIn session for {dir_stem}")
 
     # launch_persistent_context lets us set user_data_dir per profile
@@ -295,7 +297,7 @@ async def launch_li_session(pw, session_dir: Path) -> tuple[BrowserContext, Page
     await asyncio.sleep(2)
 
     if any(k in page.url for k in ("authwall", "login", "signup", "uas/login")):
-        print("  ✗ LinkedIn session expired — run:  python linkedin_outreach.py --login --profile <email>")
+        print("  ✗ LinkedIn session expired — run:  python -m automation.linkedin.outreach --login --profile <email>")
         await context.close()
         raise RuntimeError("LinkedIn session expired")
 
@@ -305,26 +307,96 @@ async def launch_li_session(pw, session_dir: Path) -> tuple[BrowserContext, Page
 
 # ── LinkedIn search navigation ────────────────────────────────────────────────
 
+def _or_group(terms: list[str]) -> str:
+    """
+    Build a LinkedIn boolean OR group: "(A OR B OR C)". Multi-word or
+    punctuated terms ("Next.js", "entry level") are phrase-quoted so LinkedIn
+    treats them as one token instead of splitting on the space/dot. Returns ""
+    for an empty list, or the bare (quoted if needed) term with no parens/OR
+    for a single-item list — parens around one term add nothing.
+    """
+    deduped = list(dict.fromkeys(t.strip() for t in terms if t and t.strip()))
+    if not deduped:
+        return ""
+    quoted = [f'"{t}"' if (" " in t or "." in t or "-" in t) else t for t in deduped]
+    if len(quoted) == 1:
+        return quoted[0]
+    return "(" + " OR ".join(quoted) + ")"
+
+
+LI_SEARCH_MAX_TERMS = 6
+# Empirically verified against the live search (2026-10-13): a query with
+# <=6 total OR'd terms across the WHOLE query (summed across every AND'd
+# group, parenthesized or not) returns results; 7+ silently returns "No
+# results found" — not an error, just an empty page. Confirmed both as one
+# flat OR group (6 ok, 7 broken) and split across groups ((4) AND (2) = 6 ok;
+# (5) AND (2) = 7 broken; (6) AND (2) = 8 broken). This is a hard LinkedIn
+# limit, not a tuning knob — stay at or under it.
+
+
+def _experience_term(experience_levels: list[str] | None) -> str:
+    """One distinctive term for the first configured level — budget is tight
+    (see LI_SEARCH_MAX_TERMS), so this deliberately isn't a whole OR group of
+    its own; is_experience_match/max_years_experience do the real filtering
+    post-search, this just biases which posts surface at all."""
+    if not experience_levels or "any" in experience_levels:
+        return ""
+    terms = _EXPERIENCE_SEARCH_TERMS.get(experience_levels[0], [])
+    return terms[0] if terms else ""
+
+
+def chunk_search_keywords(keywords: list[str], job_types: list[str],
+                          experience_levels: list[str] | None = None,
+                          max_total: int = LI_SEARCH_MAX_TERMS) -> list[list[str]]:
+    """
+    Split a (possibly long, e.g. resume-derived) keyword list into batches
+    that each fit LI_SEARCH_MAX_TERMS once job_types and the experience term
+    are accounted for, so every keyword still gets searched for — just across
+    multiple sequential searches instead of one query that would silently
+    return zero results. E.g. 8 resume keywords with 2 job_types and 1
+    experience term -> 3 slots per batch -> 3 search passes.
+    """
+    reserved = len(set(t.strip() for t in job_types if t.strip()))
+    reserved += 1 if _experience_term(experience_levels) else 0
+    per_batch = max(1, max_total - reserved)
+
+    deduped = list(dict.fromkeys(k.strip() for k in keywords if k and k.strip()))
+    if not deduped:
+        return [[]]
+    return [deduped[i:i + per_batch] for i in range(0, len(deduped), per_batch)]
+
+
 def _build_li_search_url(keywords: list[str], job_types: list[str],
                          date_filter: str,
                          experience_levels: list[str] | None = None) -> str:
+    """
+    Builds a proper boolean query instead of space-joining every term (which
+    LinkedIn's search treats as "must contain ALL of these" — essentially
+    unsatisfiable once you have several distinct tech keywords plus job types
+    plus an experience term in one flat string). Groups are OR'd internally
+    (need ANY one keyword, ANY one job type) and the groups are AND'd
+    together (need at least one keyword AND at least one job type), e.g.:
+      (React OR TypeScript) AND (OPT OR W2) AND junior
+    Caller must keep total OR'd terms <= LI_SEARCH_MAX_TERMS — see
+    chunk_search_keywords() for splitting a longer keyword list across
+    multiple searches rather than exceeding that cap in one query.
+    """
     from urllib.parse import quote_plus
 
-    # Merge job types + keywords — deduplicate, preserve order
-    all_terms = list(dict.fromkeys(job_types + keywords))
+    clauses = []
+    kw_clause = _or_group(keywords)
+    if kw_clause:
+        clauses.append(kw_clause)
 
-    # Append the first search term for each chosen experience level
-    # (just one term per level keeps the query readable; post-filter does the heavy lifting)
-    if experience_levels and "any" not in experience_levels:
-        for level in experience_levels:
-            terms = _EXPERIENCE_SEARCH_TERMS.get(level, [])
-            if terms:
-                # Add only the first/most distinctive term if not already in query
-                term = terms[0]
-                if not any(term.lower() in t.lower() for t in all_terms):
-                    all_terms.append(term)
+    jt_clause = _or_group(job_types)
+    if jt_clause:
+        clauses.append(jt_clause)
 
-    query = " ".join(all_terms)
+    exp_term = _experience_term(experience_levels)
+    if exp_term:
+        clauses.append(_or_group([exp_term]))
+
+    query = " AND ".join(clauses)
     url   = (
         "https://www.linkedin.com/search/results/content/"
         f"?keywords={quote_plus(query)}&sortBy=date_posted"
@@ -334,12 +406,17 @@ def _build_li_search_url(keywords: list[str], job_types: list[str],
     return url
 
 
-async def navigate_to_search(page: Page, config: dict):
+async def navigate_to_search(page: Page, keywords: list[str], config: dict):
+    # No experience term in the query itself — most genuinely junior-friendly
+    # posts never use the literal word "junior" (they say "2+ years", nothing
+    # at all, etc.), so requiring it in the search just loses real matches for
+    # no precision gain. is_experience_match()/max_years_experience already
+    # does the real, authoritative experience filtering post-search — that's
+    # the only place it needs to happen.
     url = _build_li_search_url(
-        config["search_keywords"],
+        keywords,
         config["job_types"],
         config.get("date_filter", "past-week"),
-        config.get("experience_levels", ["any"]),
     )
     print(f"  → Searching: {url}\n")
     await page.goto(url, wait_until="domcontentloaded")
@@ -488,7 +565,7 @@ async def collect_visible_posts(page: Page, seen_urns: set) -> list[dict]:
 
     if not raw_posts:
         try:
-            shot = _HERE / "debug_linkedin_search.png"
+            shot = LOG_DIR / "debug_linkedin_search.png"
             await page.screenshot(path=str(shot), full_page=False)
             print(f"  [debug] No posts found — screenshot: {shot.name}")
             print(f"  [debug] URL: {page.url}")
@@ -657,16 +734,119 @@ def is_job_post(text: str) -> bool:
     return any(kw in lower for kw in _JOB_KEYWORDS)
 
 
-def is_relevant_role(text: str) -> bool:
-    return any(keyword in text.lower() for keyword in _ROLE_KEYWORDS)
+def is_relevant_role(text: str, keywords: list[str] | None = None) -> bool:
+    """
+    Tight guardrail: a post is only relevant if it actually contains one of the
+    user's own configured keywords (anywhere in the post — title or JD body),
+    not some generic hardcoded CS/MIS wordlist. "frontend engineer" with no
+    literal "react" in the title still matches if the JD body mentions react;
+    "Sr. iOS Developer" or "Business Development Manager" never match "react".
+    Falls back to the old broad wordlist only if no keywords are configured at all.
+    """
+    lower = text.lower()
+    keywords = [k.strip().lower() for k in (keywords or []) if k.strip()]
+    if keywords:
+        return any(
+            re.search(r"(?<!\w)" + re.escape(kw) + r"(?!\w)", lower)
+            for kw in keywords
+        )
+    return any(keyword in lower for keyword in _ROLE_KEYWORDS)
 
 
-def is_experience_match(text: str, experience_levels: list[str]) -> bool:
+# Skills treated as an automatic high-match override in resume mode — a post
+# asking for React or Node.js shouldn't get dropped by resume_match_score just
+# because it ALSO lists several unrelated requirements that drag the overall
+# percentage down. These are deliberately specific, not the full keyword list;
+# add to this tuple if more "always worth applying" skills come up.
+PRIORITY_MATCH_SKILLS: tuple[str, ...] = ("react", "node.js")
+
+
+def priority_skill_match(text: str, job_skills: list[str] | None = None) -> str | None:
+    """
+    Returns the matched skill's display name ("React"/"Node.js") if either
+    the raw post text OR the LLM-extracted job_skills list mentions one of
+    PRIORITY_MATCH_SKILLS, else None.
+
+    Checking only raw text missed real cases: job_skills can legitimately say
+    "Node.js" or "React" when the post phrases it differently than the regex
+    expects (or reasonably normalizes/infers it), so the override silently
+    never fired even though the SAME extracted list was being shown to the
+    user in the "[skip] Resume match ... (JD wants: ...)" message right next
+    to it — i.e. the user could see "Node.js" in the skip reason and have no
+    way to know why the override didn't also see it. Checking job_skills too
+    keeps this consistent with what's actually displayed/decided elsewhere.
+    Checking raw text as well (not job_skills alone) still matters for the
+    inverse case — a skill mentioned in the post but left out of a sparse
+    extraction.
+    """
+    lower = text.lower()
+    skills_lower = [s.lower() for s in (job_skills or [])]
+    for skill in PRIORITY_MATCH_SKILLS:
+        display = "Node.js" if skill == "node.js" else skill.capitalize()
+        variants = ["node.js", "nodejs", "node"] if skill == "node.js" else [skill]
+        if any(re.search(r"(?<!\w)" + re.escape(v) + r"(?!\w)", lower)
+               for v in variants if v != "node"):
+            return display
+        # Bare "node" is too ambiguous in free text ("network node") but
+        # it's unambiguous as an extracted SKILL NAME — an LLM job-skills
+        # list isn't going to list "node" to mean anything but Node.js.
+        if any(v in s for v in (["node.js", "nodejs", "node"] if skill == "node.js" else [skill])
+               for s in skills_lower):
+            return display
+    return None
+
+
+_YEARS_RE = re.compile(
+    r"(\d{1,2})\s*(?:\+|-|–|to)?\s*(\d{1,2})?\s*\+?\s*(?:years?|yrs?)\b", re.I
+)
+
+# Title/seniority words that imply a years-of-experience floor even when no
+# number is stated in the post (e.g. "Sr. iOS Developer" with zero digits
+# anywhere). Values are the implied minimum years for that word.
+_SENIORITY_IMPLIED_YEARS = {
+    "senior": 6, "sr.": 6, " sr ": 6, "staff": 8, "principal": 9,
+    "architect": 9, "director": 10, " vp ": 12, "head of": 10,
+}
+
+
+def _max_years_mentioned(text: str) -> int | None:
+    """
+    Highest years-of-experience figure implied anywhere in the post: explicit
+    numbers ("5+ years", "3-5 years", "minimum 7 yrs") and/or seniority title
+    words ("Senior", "Staff", "Principal", ...). None if nothing is mentioned.
+    """
+    lower = text.lower()
+    found: list[int] = []
+    for m in _YEARS_RE.finditer(lower):
+        a = int(m.group(1))
+        b = int(m.group(2)) if m.group(2) else a
+        found.append(max(a, b))
+    for word, implied in _SENIORITY_IMPLIED_YEARS.items():
+        if word in lower:
+            found.append(implied)
+    return max(found) if found else None
+
+
+def is_experience_match(text: str, experience_levels: list[str],
+                        max_years: int | None = None) -> bool:
     """
     Returns True if the post text matches at least one of the configured
     experience levels, or if the filter is set to 'any' / not configured.
     Posts with NO experience mention at all are always allowed through.
+
+    When max_years is set, this is a hard ceiling: any post whose text implies
+    a requirement above max_years (explicit "7+ years", or a bare seniority
+    title like "Senior"/"Staff"/"Principal" with no digits at all) is rejected,
+    regardless of experience_levels. This is the tight "N years or less"
+    guardrail — word-list category matching alone was letting senior-titled
+    posts slip through when they didn't use one of the exact hardcoded phrases.
     """
+    if max_years is not None:
+        required = _max_years_mentioned(text)
+        if required is not None and required > max_years:
+            return False
+        return True
+
     if not experience_levels or "any" in experience_levels:
         return True
 
@@ -774,17 +954,53 @@ def extract_email(text: str) -> str | None:
     return None
 
 
-def _extract_job_details_sync(text: str) -> dict:
+def _title_matches_keywords(title: str, keywords: list[str]) -> bool:
+    """Deterministic, code-level check — never trust the LLM's own self-grading
+    (see note below), only the literal title string it (or the fallback) produced."""
+    lower = title.lower()
+    return any(
+        re.search(r"(?<!\w)" + re.escape(kw.strip().lower()) + r"(?!\w)", lower)
+        for kw in keywords if kw.strip()
+    )
+
+
+def _extract_job_details_sync(text: str, keywords: list[str] | None = None) -> dict:
+    """
+    Extract job details. When a bulk/multi-role post lists several different
+    roles ("Hiring: 1) React Dev 2) .NET Dev 3) Data Engineer..."), ask the LLM
+    to pick the title that specifically matches one of `keywords` rather than
+    just the first/most prominent role in the post — then VERIFY that choice
+    ourselves with a deterministic regex check on the returned title string.
+
+    Important: we do NOT ask the LLM to self-report a relevant:true/false flag
+    and trust it. Testing showed gemma2:2b will extract "Data Engineer II" as
+    the title and still claim relevant=true just because "React" appeared
+    somewhere else in the same post — i.e. it reflexively agrees rather than
+    actually re-checking its own extraction. The only trustworthy signal is
+    running our own keyword regex against whatever title string comes back.
+    """
+    keywords = [k.strip() for k in (keywords or []) if k.strip()]
+    kw_line = ""
+    if keywords:
+        kw_line = (
+            f"\nThis post may list MULTIPLE different roles. If so, extract the "
+            f"title of the ONE role that specifically relates to: {', '.join(keywords)}. "
+            f'The title must be a short conventional job title (2-5 words, e.g. '
+            f'"React Developer" or "Frontend Engineer") — never a sentence or a '
+            f'quote from the post. If none of the roles relate to '
+            f'{", ".join(keywords)}, reply with "title":"NONE".'
+        )
     try:
         import ollama
         resp = ollama.chat(model=OLLAMA_MODEL, messages=[{
             "role": "user",
             "content": (
-                f"Extract job details from this LinkedIn post. Reply with ONLY valid JSON, no markdown.\n\n"
+                f"Extract job details from this LinkedIn post. Reply with ONLY valid JSON, no markdown."
+                f"{kw_line}\n\n"
                 f"POST:\n{text[:500]}\n\n"
                 f'Reply: {{"title":"job title","company":"company or empty","location":"city/remote/empty","type":"OPT/W2/C2C/contract/fulltime"}}'
             ),
-        }])
+        }], options={"temperature": 0})
         raw = resp.message.content.strip()
         raw = re.sub(r"^```[a-z]*\s*", "", raw, flags=re.MULTILINE)
         raw = re.sub(r"```$", "", raw, flags=re.MULTILINE).strip()
@@ -792,11 +1008,22 @@ def _extract_job_details_sync(text: str) -> dict:
         title = data.get("title", "Software Engineer")
         if isinstance(title, list):
             title = title[0] if title else "Software Engineer"
+        title = str(title) or "Software Engineer"
+        # A real job title is short. Anything longer is the model quoting a
+        # sentence back instead of extracting a title — untrustworthy, reject
+        # rather than send an email with a garbled subject line.
+        title_is_sane = len(title.split()) <= 6
+        relevant = True if not keywords else (
+            title_is_sane
+            and title.strip().upper() != "NONE"
+            and _title_matches_keywords(title, keywords)
+        )
         return {
-            "title":    str(title) or "Software Engineer",
+            "title":    title,
             "company":  str(data.get("company", "") or ""),
             "location": str(data.get("location", "") or ""),
             "type":     str(data.get("type", "") or ""),
+            "relevant": relevant,
         }
     except Exception:
         lower = text.lower()
@@ -806,21 +1033,94 @@ def _extract_job_details_sync(text: str) -> dict:
             if role in lower:
                 title = role.title()
                 break
-        return {"title": title, "company": "", "location": "", "type": ""}
+        # Ollama unavailable — the title guess above is always a generic word
+        # ("Developer"/"Engineer"), never keyword-specific, so checking the
+        # keyword against THAT title would reject everything. Degrade to the
+        # same raw-text keyword check is_relevant_role already did (less
+        # precise about multi-role posts, but not a guaranteed reject).
+        relevant = True if not keywords else any(
+            re.search(r"(?<!\w)" + re.escape(kw.lower()) + r"(?!\w)", lower)
+            for kw in keywords
+        )
+        return {"title": title, "company": "", "location": "", "type": "", "relevant": relevant}
 
 
-async def extract_job_details(text: str) -> dict:
+async def extract_job_details(text: str, keywords: list[str] | None = None) -> dict:
     """Run Ollama synchronously in a thread so it doesn't block the event loop."""
-    return await asyncio.to_thread(_extract_job_details_sync, text)
+    return await asyncio.to_thread(_extract_job_details_sync, text, keywords)
+
+
+def _extract_job_skills_sync(text: str, keywords: list[str] | None = None) -> list[str]:
+    """
+    Pull the specific technologies/skills THIS post is asking for — independent
+    of the candidate's resume — so resume_match_score() can compare "what they
+    want" against "what the resume has". A focused extraction task the small
+    local model handles reliably (unlike self-grading relevance, see the note
+    on _extract_job_details_sync).
+
+    When keywords are given and the post lists MULTIPLE roles, it's told to
+    list skills for the specific role matching those keywords, not the whole
+    post — otherwise a bulk post ("React Dev / .NET Dev / Data Engineer...")
+    would return every role's skills combined, diluting a genuinely good
+    match's score with irrelevant requirements from the other listed roles.
+    """
+    keywords = [k.strip() for k in (keywords or []) if k.strip()]
+    kw_line = (
+        f"\nIf this post lists MULTIPLE different roles, list skills ONLY for "
+        f"the one role that relates to: {', '.join(keywords)} — ignore the "
+        f"other roles' requirements entirely."
+        if keywords else ""
+    )
+    try:
+        import ollama
+        resp = ollama.chat(model=OLLAMA_MODEL, messages=[{
+            "role": "user",
+            "content": (
+                "List the specific technical skills, technologies, frameworks, "
+                "or tools this job posting explicitly requires or mentions."
+                f"{kw_line}\n"
+                'Reply with ONLY a valid JSON array of short strings, e.g. '
+                '["React","AWS","Python"]. If none are mentioned, reply with [].\n\n'
+                f"POST:\n{text[:500]}"
+            ),
+        }], options={"temperature": 0})
+        raw = resp.message.content.strip()
+        raw = re.sub(r"^```[a-z]*\s*", "", raw, flags=re.MULTILINE)
+        raw = re.sub(r"```$", "", raw, flags=re.MULTILINE).strip()
+        data = json.loads(raw)
+        if not isinstance(data, list):
+            return []
+        return [str(s).strip() for s in data if str(s).strip()]
+    except Exception:
+        return []
+
+
+async def extract_job_skills(text: str, keywords: list[str] | None = None) -> list[str]:
+    return await asyncio.to_thread(_extract_job_skills_sync, text, keywords)
 
 
 # ── Email composition ─────────────────────────────────────────────────────────
+
+LINKEDIN_EMAIL_DISPLAYED_YEARS = 4
+
+
+def _strip_hashtags(text: str) -> str:
+    """Remove every #hashtag token — recruiter posts commonly end with a long
+    block of them ("#Hiring #Python #AWS #OPT ...") and some interleave them
+    mid-post too — then collapse the blank lines/runs of spaces left behind."""
+    text = re.sub(r"#\w+", "", text)
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"[ \t]*\n[ \t]*", "\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
 
 def _compose_cold_email_sync(
     recruiter_name: str,
     job_details: dict,
     post_snippet: str,
     profile: dict,
+    job_url: str = "",
 ) -> tuple[str, str]:
     """
     Build a structured cold outreach email with bullet-point candidate details.
@@ -833,7 +1133,11 @@ def _compose_cold_email_sync(
     visa_expiry      = profile.get("visa_expiry", "")
     w2_c2c           = profile.get("w2_c2c", "W2")
     open_to_f2f      = profile.get("open_to_f2f", "Yes")
-    years            = profile.get("years_experience", 3)
+    # Shown as a flat "4 yrs" (not "5+") specifically in this LinkedIn cold
+    # email, per explicit request — overridden here only, not in profiles.json
+    # (which still holds the real 5 for resume tailoring / Dice outreach / any
+    # other consumer that shouldn't be affected by this one template's choice).
+    years            = LINKEDIN_EMAIL_DISPLAYED_YEARS
     skills           = (profile.get("skills", "") or "")[:200]
     location         = profile.get("location", "")
     available        = profile.get("available_to_start", "immediately")
@@ -848,7 +1152,7 @@ def _compose_cold_email_sync(
     greeting = f"Hi {first_name}," if first_name else "Hi,"
 
     company_label = f" at {company}" if company else ""
-    subject = f"Interested in {title}{company_label} — {work_auth} | {years}+ yrs exp"
+    subject = f"Interested in {title}{company_label} — {work_auth} | {years} yrs exp"
 
     # Opening line references their post
     opener = (
@@ -870,7 +1174,7 @@ def _compose_cold_email_sync(
         bullets.append(f"• LinkedIn: {linkedin}")
     if phone:
         bullets.append(f"• Phone: {phone}")
-    bullets.append(f"• Experience: {years}+ years ({skills})")
+    bullets.append(f"• Experience: {years} years ({skills})")
     bullets.append(f"• Availability: {available}")
 
     body = (
@@ -883,17 +1187,221 @@ def _compose_cold_email_sync(
         f"Best regards,\n{name}"
     )
 
+    # Quote the WHOLE post underneath the signature, hashtags stripped — this
+    # is what puts the JD where it's actually visible: in the sent email
+    # itself in Gmail, not just a CSV log file nobody but the sender sees.
+    # job_url is appended too whenever the scraper managed to find one
+    # (LinkedIn's current post-search page rarely exposes a direct permalink
+    # in the DOM, so this is often blank).
+    quote = _strip_hashtags(post_snippet or "")
+    if quote:
+        body += f"\n\n---\nRegarding your post:\n\"{quote}\""
+        if job_url:
+            body += f"\n{job_url}"
+
     return subject, body
 
 
-async def compose_cold_email(recruiter_name, job_details, post_snippet, profile) -> tuple[str, str]:
+async def compose_cold_email(recruiter_name, job_details, post_snippet, profile,
+                             job_url: str = "") -> tuple[str, str]:
     """Run Ollama in a thread so it doesn't block the event loop."""
     return await asyncio.to_thread(
-        _compose_cold_email_sync, recruiter_name, job_details, post_snippet, profile
+        _compose_cold_email_sync, recruiter_name, job_details, post_snippet, profile, job_url
     )
 
 
 # ── Main outreach loop ────────────────────────────────────────────────────────
+
+async def _run_search_pass(page: Page, keywords: list[str], config: dict, gs,
+                           match_keywords: list[str], resume_keywords: list[str],
+                           resume_match_threshold: float, profile_data: dict,
+                           seen_urns: set, posts_seen: int, emails_sent: int,
+                           max_posts_limit: int, deadline: float,
+                           p) -> tuple[int, int]:
+    """
+    One LinkedIn search (for this keyword batch — see chunk_search_keywords)
+    plus scroll-and-process pass. posts_seen/emails_sent come in as the
+    cumulative totals across all batches so far and are returned updated, so
+    the overall max_emails budget is respected across the whole run, not
+    reset per batch. seen_urns is also cumulative/shared across batches so a
+    post surfaced by two different searches is only processed once.
+
+    max_posts_limit is THIS batch's post ceiling (config["max_posts"] split
+    across batches, see run_outreach) — without a per-batch cap, one early
+    batch can exhaust the whole global budget and starve every batch after
+    it, which is exactly what happened before this was added (8 keywords,
+    batch 1 alone used all 60 posts, batch 2 never ran). deadline is a
+    time.monotonic() wall-clock cutoff for this batch, enforcing
+    max_runtime_minutes even if the post/email counts haven't been hit yet.
+    """
+    await navigate_to_search(page, keywords, config)
+
+    empty_rounds     = 0
+    scroll_no_change = 0
+    while (posts_seen < max_posts_limit and emails_sent < config["max_emails"]
+           and time.monotonic() < deadline):
+        posts = await collect_visible_posts(page, seen_urns)
+
+        if not posts:
+            empty_rounds += 1
+            if empty_rounds >= 8:
+                p("No new posts after 8 scroll attempts — stopping this batch.")
+                break
+            p(f"No new posts visible — scrolling... ({empty_rounds}/8)")
+            grew = await scroll_for_more(page)
+            scroll_no_change = 0 if grew else scroll_no_change + 1
+            if scroll_no_change >= 4:
+                p("Page height unchanged after 4 scrolls — end of results for this batch.")
+                break
+            continue
+        empty_rounds     = 0
+        scroll_no_change = 0
+
+        for post in posts:
+            if (posts_seen >= max_posts_limit or emails_sent >= config["max_emails"]
+                    or time.monotonic() >= deadline):
+                break
+
+            text = post["text"]
+            posts_seen += 1
+
+            if not is_job_post(text):
+                continue
+
+            if not is_relevant_role(text, match_keywords):
+                p(f"[skip] Doesn't match keyword(s)/resume skills — post {posts_seen}")
+                continue
+
+            if not is_experience_match(text, config.get("experience_levels", ["any"]),
+                                       config.get("max_years_experience")):
+                p(f"[skip] Experience level mismatch — post {posts_seen}")
+                continue
+
+            if not is_location_match(text, config.get("locations", [])):
+                p(f"[skip] Location mismatch — post {posts_seen}")
+                continue
+
+            email = extract_email(text)
+            if not email:
+                continue
+
+            if email in gs.sent_emails or recruiter_db.was_contacted(email):
+                p(f"[skip] Already emailed {email}")
+                # Still update last_seen in the DB for this recruiter
+                recruiter_db.upsert(email=email, source="linkedin", status="contacted")
+                continue
+
+            details = await extract_job_details(text, match_keywords)
+
+            # Hard reject on the literal "NONE" sentinel regardless of mode —
+            # this means the multi-role picker explicitly found NO role in
+            # the post relating to match_keywords at all (as opposed to just
+            # not literally containing the keyword, the old brittle check
+            # that wrongly rejected "Frontend Engineer"). In production this
+            # caught two real false positives the score gate alone missed: a
+            # training/bootcamp ad and a "profile marketing services" ad —
+            # neither a job posting — both scored 100% because the skills
+            # extractor echoed the hinted keywords back as "requirements"
+            # with nothing real to measure them against.
+            if details.get("title", "").strip().upper() == "NONE":
+                p(f"[skip] No role in this post relates to your keywords — "
+                  f"post {posts_seen} (likely not a real job posting)")
+                continue
+
+            if resume_keywords:
+                # Resume mode: the percentage match below is the sole,
+                # authoritative gate. The literal title-keyword check isn't
+                # trustworthy enough on its own here — it would correctly
+                # reject "Data Engineer" (good) but ALSO wrongly reject
+                # "Frontend Engineer" when React only appears in the JD,
+                # not the title. match_keywords is deliberately your TOP
+                # resume skills (not the full resume) so a tangential match
+                # on unrelated background skills can't inflate the score.
+                job_skills = await extract_job_skills(text, match_keywords)
+                raw_score  = resume_match_score(match_keywords, job_skills)
+                priority_hit = priority_skill_match(text, job_skills)
+
+                if priority_hit:
+                    # Separate case, per explicit request: a JD mentioning
+                    # React or Node.js is an automatic high match regardless
+                    # of the overall percentage — these are the core stack
+                    # worth pursuing even when a post also lists several
+                    # unrelated requirements that would otherwise drag
+                    # raw_score below threshold.
+                    match_score = 1.0
+                    p(f"[priority match] JD mentions {priority_hit} — treating as "
+                      f"high match (raw resume score was {raw_score:.0%}) — post {posts_seen}")
+                elif raw_score < resume_match_threshold:
+                    p(f"[skip] Resume match {raw_score:.0%} < "
+                      f"{resume_match_threshold:.0%} required — post {posts_seen} "
+                      f"(JD wants: {', '.join(job_skills) or 'nothing identifiable'})")
+                    continue
+                else:
+                    match_score = raw_score
+            else:
+                # No resume available — fall back to the old literal
+                # title-keyword gate as the only relevance signal we have.
+                match_score = None
+                if not details.get("relevant", True):
+                    p(f"[skip] Extracted role \"{details['title']}\" not relevant to "
+                      f"keyword(s) — post {posts_seen} (likely a multi-role post)")
+                    continue
+
+            recruiter = post.get("author", "")
+
+            company_tag = f" @ {details['company']}" if details['company'] else ""
+            match_tag = f" [resume match {match_score:.0%}]" if resume_keywords else ""
+            p(f"[post {posts_seen}] {details['title']}{company_tag}{match_tag} — {email}")
+
+            subject, body = await compose_cold_email(
+                recruiter_name=recruiter,
+                job_details=details,
+                post_snippet=text,
+                profile=profile_data,
+                job_url=post.get("url", ""),
+            )
+
+            jd_context = f"{details.get('title','')} {details.get('company','')} {text[:600]}"
+            resume = gs.pick_and_tailor_resume(details["title"], jd_context)
+
+            sent = gs.send_cold_email(
+                to=email,
+                subject=subject,
+                body=body,
+                resume=resume,
+                source="linkedin",
+                company=details.get("company", ""),
+                job_url=post.get("url", ""),
+                jd_snippet=text[:500],
+            )
+
+            if sent:
+                emails_sent += 1
+                p(f"✓ Email sent → {email}  (resume: {resume.name if resume else 'none'})")
+                recruiter_db.upsert(
+                    email=email,
+                    name=recruiter,
+                    company=details.get("company", ""),
+                    title=details.get("title", ""),
+                    location=details.get("location", ""),
+                    source="linkedin",
+                    status="contacted",
+                )
+            else:
+                p(f"✗ Failed to send → {email}")
+
+            delay = random.uniform(config.get("delay_min", 6), config.get("delay_max", 14))
+            await asyncio.sleep(delay)
+
+        has_more = await scroll_for_more(page)
+        if not has_more and posts_seen >= max_posts_limit:
+            break
+        if time.monotonic() >= deadline:
+            p("Batch time budget reached — moving to next batch.")
+            break
+
+    return posts_seen, emails_sent
+
 
 async def run_outreach(config: dict, tag: str = ""):
     """
@@ -933,120 +1441,87 @@ async def run_outreach(config: dict, tag: str = ""):
         resume_path=resume_path,
     )
 
+    # Resume-based matching: analyze the actual resume instead of requiring a
+    # manually typed keyword. Falls back to a manually-set search_keywords if
+    # the resume can't be found/parsed, so profiles without a usable resume
+    # still work the old way rather than silently matching nothing.
+    resolved_resume = resume_path or gs.pick_resume("")
+    resume_keywords: list[str] = get_resume_keywords(resolved_resume) if resolved_resume else []
+    resume_match_threshold = config.get("resume_match_threshold", 0.6)
+
+    if not config.get("search_keywords") and resume_keywords:
+        config["search_keywords"] = resume_keywords[:8]
+        p(f"No keywords configured — derived from resume: {', '.join(resume_keywords[:8])}")
+
+    # Title-anchor keywords = the TOP resume skills (same list that seeded the
+    # search), not the full resume. A resume covering many domains (e.g. prior
+    # data-engineering work alongside current frontend work) can score well on
+    # raw skill overlap for roles you're not actually targeting anymore — a
+    # "Data Engineer" post scored 75% purely on Python/AWS Glue/Redshift
+    # overlap in testing, despite the account being set up for React roles.
+    # Anchoring the title gate to the top skills keeps resume_match_score (the
+    # full list) focused on "how much of THIS targeted role do I satisfy"
+    # rather than "do I have ANY skill this post happens to mention".
+    match_keywords = config.get("search_keywords") or resume_keywords
+
     exp_display = ", ".join(config.get("experience_levels", ["any"]))
     p(f"Sender    : {sender_name} <{sender_email}>")
     p(f"Keywords  : {' '.join(config['search_keywords'])}")
+    if resume_keywords:
+        p(f"Resume    : {len(resume_keywords)} skills extracted — "
+          f"requiring >= {resume_match_threshold:.0%} JD match")
     p(f"Types     : {' '.join(config['job_types'])}")
     p(f"Experience: {exp_display}")
     p(f"Locations : {', '.join(config.get('locations', ['ALL']))}")
     p(f"Limit     : {config['max_posts']} posts / {config['max_emails']} emails")
 
+    # LinkedIn's content search silently returns ZERO results past 6 total
+    # OR'd terms in one query (verified empirically — not length, an exact
+    # term-count cliff). A resume can easily produce 8+ top keywords, so
+    # those get split into multiple batches and searched sequentially —
+    # effectively "multiple searches to get all the posts" rather than one
+    # query that would return nothing. posts_seen/emails_sent/seen_urns
+    # carry over across batches so overall limits and dedup still apply.
+    keyword_batches = chunk_search_keywords(
+        config.get("search_keywords", []), config["job_types"],
+    )
+    if len(keyword_batches) > 1:
+        p(f"{len(keyword_batches)} search passes needed to cover all keywords "
+          f"(LinkedIn allows max {LI_SEARCH_MAX_TERMS} OR'd terms per query)")
+
+    # Split max_posts and max_runtime_minutes evenly across batches so one
+    # batch can't exhaust the whole budget and starve the rest (observed:
+    # with a single shared 60-post cap, batch 1 alone used all 60 and batch
+    # 2 never ran at all). Each batch still respects the GLOBAL max_emails
+    # cap (not split) since outbound email volume is the sensitive one.
+    max_runtime_minutes = config.get("max_runtime_minutes", 30)
+    per_batch_posts     = max(1, config["max_posts"] // len(keyword_batches))
+    per_batch_seconds   = max(60, (max_runtime_minutes * 60) // len(keyword_batches))
+    run_deadline        = time.monotonic() + max_runtime_minutes * 60
+    p(f"Runtime cap: {max_runtime_minutes} min total "
+      f"(~{per_batch_seconds // 60} min / batch)  |  "
+      f"Posts/batch: ~{per_batch_posts}")
+
     async with async_playwright() as pw:
         context, page = await launch_li_session(pw, session_dir)
-
-        await navigate_to_search(page, config)
 
         seen_urns: set   = set()
         posts_seen: int  = 0
         emails_sent: int = 0
 
-        empty_rounds     = 0
-        scroll_no_change = 0
-        while posts_seen < config["max_posts"] and emails_sent < config["max_emails"]:
-            posts = await collect_visible_posts(page, seen_urns)
-
-            if not posts:
-                empty_rounds += 1
-                if empty_rounds >= 8:
-                    p("No new posts after 8 scroll attempts — stopping.")
-                    break
-                p(f"No new posts visible — scrolling... ({empty_rounds}/8)")
-                grew = await scroll_for_more(page)
-                scroll_no_change = 0 if grew else scroll_no_change + 1
-                if scroll_no_change >= 4:
-                    p("Page height unchanged after 4 scrolls — end of results.")
-                    break
-                continue
-            empty_rounds     = 0
-            scroll_no_change = 0
-
-            for post in posts:
-                if posts_seen >= config["max_posts"] or emails_sent >= config["max_emails"]:
-                    break
-
-                text = post["text"]
-                posts_seen += 1
-
-                if not is_job_post(text):
-                    continue
-
-                if not is_relevant_role(text):
-                    p(f"[skip] Not a CS/MIS-related role — post {posts_seen}")
-                    continue
-
-                if not is_experience_match(text, config.get("experience_levels", ["any"])):
-                    p(f"[skip] Experience level mismatch — post {posts_seen}")
-                    continue
-
-                if not is_location_match(text, config.get("locations", [])):
-                    p(f"[skip] Location mismatch — post {posts_seen}")
-                    continue
-
-                email = extract_email(text)
-                if not email:
-                    continue
-
-                if email in gs.sent_emails:
-                    p(f"[skip] Already emailed {email}")
-                    # Still update last_seen in the DB for this recruiter
-                    recruiter_db.upsert(email=email, source="linkedin", status="contacted")
-                    continue
-
-                details   = await extract_job_details(text)
-                recruiter = post.get("author", "")
-
-                company_tag = f" @ {details['company']}" if details['company'] else ""
-                p(f"[post {posts_seen}] {details['title']}{company_tag} — {email}")
-
-                subject, body = await compose_cold_email(
-                    recruiter_name=recruiter,
-                    job_details=details,
-                    post_snippet=text[:300],
-                    profile=profile_data,
-                )
-
-                jd_context = f"{details.get('title','')} {details.get('company','')} {text[:600]}"
-                resume = gs.pick_and_tailor_resume(details["title"], jd_context)
-
-                sent = gs.send_cold_email(
-                    to=email,
-                    subject=subject,
-                    body=body,
-                    resume=resume,
-                    source=post.get("url", "linkedin"),
-                )
-
-                if sent:
-                    emails_sent += 1
-                    p(f"✓ Email sent → {email}  (resume: {resume.name if resume else 'none'})")
-                    recruiter_db.upsert(
-                        email=email,
-                        name=recruiter,
-                        company=details.get("company", ""),
-                        title=details.get("title", ""),
-                        location=details.get("location", ""),
-                        source="linkedin",
-                        status="contacted",
-                    )
-                else:
-                    p(f"✗ Failed to send → {email}")
-
-                delay = random.uniform(config.get("delay_min", 6), config.get("delay_max", 14))
-                await asyncio.sleep(delay)
-
-            has_more = await scroll_for_more(page)
-            if not has_more and posts_seen >= config["max_posts"]:
+        for batch_idx, kw_batch in enumerate(keyword_batches, 1):
+            if (posts_seen >= config["max_posts"] or emails_sent >= config["max_emails"]
+                    or time.monotonic() >= run_deadline):
                 break
+            if len(keyword_batches) > 1:
+                p(f"--- Search {batch_idx}/{len(keyword_batches)}: {', '.join(kw_batch)} ---")
+            batch_max_posts = min(config["max_posts"], posts_seen + per_batch_posts)
+            batch_deadline  = min(run_deadline, time.monotonic() + per_batch_seconds)
+            posts_seen, emails_sent = await _run_search_pass(
+                page, kw_batch, config, gs, match_keywords, resume_keywords,
+                resume_match_threshold, profile_data, seen_urns,
+                posts_seen, emails_sent, batch_max_posts, batch_deadline, p,
+            )
 
         p(f"Done.  Posts scanned: {posts_seen}  |  Emails sent: {emails_sent}")
         await context.close()
@@ -1091,7 +1566,7 @@ async def login_only(sender_email: str):
         await browser.close()
 
     print(f"\n  ✓ Session saved → {state_file}")
-    print(f"  ✓ Run:  python linkedin_outreach.py --profile {sender_email}\n")
+    print(f"  ✓ Run:  python -m automation.linkedin.outreach --profile {sender_email}\n")
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────
@@ -1109,11 +1584,11 @@ if __name__ == "__main__":
     profile_arg = _get_profile_arg()
 
     if "--setup" in sys.argv:
-        # python linkedin_outreach.py --setup [--profile email]
+        # python -m automation.linkedin.outreach --setup [--profile email]
         prompt_li_config(preset_email=profile_arg)
 
     elif "--login" in sys.argv:
-        # python linkedin_outreach.py --login --profile email@gmail.com
+        # python -m automation.linkedin.outreach --login --profile email@gmail.com
         if not profile_arg:
             # Pick from profiles.json if available
             _profiles: dict = {}
@@ -1137,10 +1612,10 @@ if __name__ == "__main__":
         asyncio.run(login_only(profile_arg))
 
     elif "--parallel" in sys.argv:
-        # python linkedin_outreach.py --parallel  → all profiles simultaneously
+        # python -m automation.linkedin.outreach --parallel  → all profiles simultaneously
         all_cfg = _load_all_configs()
         if not all_cfg:
-            print("  No profiles configured — run:  python linkedin_outreach.py --setup")
+            print("  No profiles configured — run:  python -m automation.linkedin.outreach --setup")
             sys.exit(1)
         print(f"  Running {len(all_cfg)} profile(s) IN PARALLEL...\n")
 
@@ -1164,10 +1639,10 @@ if __name__ == "__main__":
         asyncio.run(_run_all_parallel())
 
     elif "--all" in sys.argv:
-        # python linkedin_outreach.py --all  → run every configured profile sequentially
+        # python -m automation.linkedin.outreach --all  → run every configured profile sequentially
         all_cfg = _load_all_configs()
         if not all_cfg:
-            print("  No profiles configured — run:  python linkedin_outreach.py --setup")
+            print("  No profiles configured — run:  python -m automation.linkedin.outreach --setup")
             sys.exit(1)
         print(f"  Running {len(all_cfg)} profile(s) sequentially...\n")
         for email, cfg in all_cfg.items():
@@ -1177,7 +1652,7 @@ if __name__ == "__main__":
             asyncio.run(run_outreach(cfg))
 
     elif "--setup-all" in sys.argv:
-        # python linkedin_outreach.py --setup-all
+        # python -m automation.linkedin.outreach --setup-all
         # ── Full wizard: show status for every profile, configure each one ────
         _profiles: dict = {}
         if PROFILES_JSON.exists():
@@ -1232,7 +1707,7 @@ if __name__ == "__main__":
             print(f"\n{'─'*W}")
             print("  The following profiles still need a LinkedIn login:\n")
             for e in missing_li:
-                print(f"    python linkedin_outreach.py --login --profile {e}")
+                print(f"    python -m automation.linkedin.outreach --login --profile {e}")
             print()
 
         # ── Final status ──────────────────────────────────────────────────────
@@ -1244,12 +1719,12 @@ if __name__ == "__main__":
         print(f"  Setup complete.  {len(ready)}/{len(_profiles)} profile(s) ready to run.\n")
         if len(ready) == len(_profiles):
             print("  Start outreach:")
-            print("    python linkedin_outreach.py --parallel   ← both at once")
-            print("    python linkedin_outreach.py --all        ← one after another")
+            print("    python -m automation.linkedin.outreach --parallel   ← both at once")
+            print("    python -m automation.linkedin.outreach --all        ← one after another")
         print(f"{'═'*W}\n")
 
     elif "--list" in sys.argv:
-        # python linkedin_outreach.py --list  → show configured profiles
+        # python -m automation.linkedin.outreach --list  → show configured profiles
         all_cfg = _load_all_configs()
         _profiles: dict = {}
         if PROFILES_JSON.exists():
@@ -1274,7 +1749,7 @@ if __name__ == "__main__":
                 print(f"    LinkedIn: {li_ok}  Gmail: {gm_ok}  Keywords: {kw}  Experience: {exp}")
 
     else:
-        # python linkedin_outreach.py [--profile email] [--keywords kw1 kw2] [--date past-week]
+        # python -m automation.linkedin.outreach [--profile email] [--keywords kw1 kw2] [--date past-week]
         config = load_li_config(profile_arg)
         # CLI overrides (from dashboard)
         if "--keywords" in sys.argv:
@@ -1289,6 +1764,18 @@ if __name__ == "__main__":
             idx = sys.argv.index("--date")
             if idx + 1 < len(sys.argv):
                 config["date_filter"] = sys.argv[idx + 1]
+        if "--max-years" in sys.argv:
+            idx = sys.argv.index("--max-years")
+            if idx + 1 < len(sys.argv):
+                config["max_years_experience"] = int(sys.argv[idx + 1])
+        if "--resume-match" in sys.argv:
+            idx = sys.argv.index("--resume-match")
+            if idx + 1 < len(sys.argv):
+                config["resume_match_threshold"] = int(sys.argv[idx + 1]) / 100
+        if "--max-runtime" in sys.argv:
+            idx = sys.argv.index("--max-runtime")
+            if idx + 1 < len(sys.argv):
+                config["max_runtime_minutes"] = int(sys.argv[idx + 1])
         if "--job-types" in sys.argv:
             idx = sys.argv.index("--job-types")
             jts = []
@@ -1304,8 +1791,11 @@ if __name__ == "__main__":
                 if arg.startswith("--"): break
                 values.append(arg)
             if values:
+                # target_roles is NOT merged into search_keywords — doing so used to
+                # silently widen the keyword match (and therefore which posts get
+                # emailed) to every generic CS/MIS term, defeating the point of a
+                # specific --keywords filter like "React".
                 config["target_roles"] = values
-                config["search_keywords"] = list(dict.fromkeys(config["search_keywords"] + values))
         if "--experience-levels" in sys.argv:
             idx = sys.argv.index("--experience-levels")
             values = []

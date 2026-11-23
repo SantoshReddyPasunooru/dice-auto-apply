@@ -10,7 +10,7 @@ import pathlib
 import pytest
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent))
-from company_apply import filter_jobs
+from automation.company import filter_jobs
 
 
 def _make_job(title, desc="", location="Remote", url=None):

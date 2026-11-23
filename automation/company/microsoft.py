@@ -32,17 +32,7 @@ from playwright.async_api import Page
 
 from .common import answer_for, SUBMIT_WAIT
 
-try:
-    from apply_logger import log as _log
-except ImportError:
-    import sys as _sys
-    _sys.path.insert(0, str(Path(__file__).parent.parent))
-    try:
-        from apply_logger import log as _log
-    except ImportError:
-        class _NullLog:
-            def __getattr__(self, _): return lambda *a, **k: None
-        _log = _NullLog()
+from automation.shared.apply_logger import log as _log
 
 
 # ── Job listing (REST API — no browser needed) ─────────────────────────────────

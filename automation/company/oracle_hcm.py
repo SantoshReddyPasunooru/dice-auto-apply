@@ -18,12 +18,7 @@ from pathlib import Path
 
 from playwright.async_api import Page
 
-try:
-    from apply_logger import log as _log
-except ImportError:
-    import sys as _sys
-    _sys.path.insert(0, str(Path(__file__).parent.parent))
-    from apply_logger import log as _log
+from automation.shared.apply_logger import log as _log
 
 BASE_URL = "https://egug.fa.us2.oraclecloud.com/hcmUI/CandidateExperience/en/sites/CX_1"
 API_URL = "https://egug.fa.us2.oraclecloud.com/hcmRestApi/resources/latest/recruitingCEJobRequisitions"

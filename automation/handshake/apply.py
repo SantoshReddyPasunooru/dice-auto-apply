@@ -8,18 +8,18 @@ import json
 import re
 from datetime import datetime
 from pathlib import Path
+from automation.shared.paths import DATA_DIR
 from urllib.parse import quote_plus
 
 from playwright.async_api import async_playwright, Page
-from company_apply.common import answer_for
+from automation.company.common import answer_for
 
-from job_eligibility import early_career_rejection_reason
-from apply_logger import log as _log
+from automation.shared.job_eligibility import early_career_rejection_reason
+from automation.shared.apply_logger import log as _log
 
-HERE = Path(__file__).parent
-PROFILES_JSON = HERE / "profiles.json"
-RESUMES_JSON = HERE / "resumes.json"
-APPLIED_CSV = HERE / "handshake_applied_jobs.csv"
+PROFILES_JSON = DATA_DIR / "profiles.json"
+RESUMES_JSON = DATA_DIR / "resumes.json"
+APPLIED_CSV = DATA_DIR / "handshake_applied_jobs.csv"
 
 
 def safe_email(email: str) -> str:
@@ -304,7 +304,7 @@ async def apply_job(page: Page, job: dict, resume: Path | None, profile: dict) -
     if "myworkdayjobs.com" in external_url:
         _log.var("ats_detected", "Workday", note=external_url)
         try:
-            from company_apply.workday import _fill_workday
+            from automation.company.workday import _fill_workday
             status = await _fill_workday(
                 page, profile, profile.get("email", ""), resume,
                 "Handshake external employer", new_pages=[]
@@ -318,7 +318,7 @@ async def apply_job(page: Page, job: dict, resume: Path | None, profile: dict) -
     if "greenhouse.io" in external_url:
         _log.var("ats_detected", "Greenhouse", note=external_url)
         try:
-            from company_apply.greenhouse import _fill_greenhouse
+            from automation.company.greenhouse import _fill_greenhouse
             status = await _fill_greenhouse(page, profile, profile.get("email", ""), resume, job.get("title", ""), "Handshake external employer")
             _log.var("ats_result", status, note="Greenhouse fill result")
             _log.ret("apply_job", status)
@@ -329,7 +329,7 @@ async def apply_job(page: Page, job: dict, resume: Path | None, profile: dict) -
     if "lever.co" in external_url:
         _log.var("ats_detected", "Lever", note=external_url)
         try:
-            from company_apply.lever import _fill_lever
+            from automation.company.lever import _fill_lever
             status = await _fill_lever(page, profile, profile.get("email", ""), resume)
             _log.var("ats_result", status, note="Lever fill result")
             _log.ret("apply_job", status)
@@ -340,7 +340,7 @@ async def apply_job(page: Page, job: dict, resume: Path | None, profile: dict) -
     if "ashbyhq.com" in external_url:
         _log.var("ats_detected", "Ashby", note=external_url)
         try:
-            from company_apply.ashby import _fill_ashby
+            from automation.company.ashby import _fill_ashby
             status = await _fill_ashby(page, profile, profile.get("email", ""), resume)
             _log.var("ats_result", status, note="Ashby fill result")
             _log.ret("apply_job", status)
@@ -489,7 +489,7 @@ async def run(args) -> None:
         "implementation analyst", "product analyst", "intern",
     ]
     levels = [item.strip() for item in args.experience_levels.split(",") if item.strip()]
-    max_years = max(0, min(4, args.max_required_years))
+    max_years = max(0, args.max_required_years)
     _log.var("keywords", keywords, note=f"{len(keywords)} keyword(s)")
     _log.var("experience_levels", levels)
     _log.var("max_required_years", max_years)

@@ -23,12 +23,7 @@ from typing import Optional
 
 from playwright.async_api import Page, BrowserContext
 
-try:
-    from apply_logger import log as _log
-except ImportError:
-    import sys as _sys
-    _sys.path.insert(0, str(Path(__file__).parent.parent))
-    from apply_logger import log as _log
+from automation.shared.apply_logger import log as _log
 
 SEARCH_URL = "https://jobs.apple.com/api/v1/search"
 

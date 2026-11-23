@@ -8,6 +8,7 @@ Thresholds are intentionally generous to avoid flakiness on slow CI boxes.
 import csv, sys, pathlib, time, random, string
 from datetime import datetime, timedelta
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent))
+sys.path.insert(0, str(pathlib.Path(__file__).parent.parent.parent))
 
 import dashboard
 from dashboard import (

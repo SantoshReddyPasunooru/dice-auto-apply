@@ -11,26 +11,16 @@ from pathlib import Path
 from typing import Optional
 
 from dotenv import load_dotenv
-from job_eligibility import early_career_rejection_reason
+from automation.shared.job_eligibility import early_career_rejection_reason
 from playwright.async_api import async_playwright, Page, Frame, BrowserContext
 try:
-    import gmail_sender as _gmail_sender
+    from automation.gmail import sender as _gmail_sender
 except ImportError:
     _gmail_sender = None
 
 load_dotenv()
 
-try:
-    from apply_logger import log as _log
-except ImportError:
-    import sys as _sys
-    _sys.path.insert(0, str(Path(__file__).parent.parent))
-    try:
-        from apply_logger import log as _log
-    except ImportError:
-        class _NullLog:
-            def __getattr__(self, _): return lambda *a, **k: None
-        _log = _NullLog()
+from automation.shared.apply_logger import log as _log
 
 # ── Imports from sibling modules ────────────────────────────────────────────────
 from .common import (
@@ -103,6 +93,8 @@ async def apply_to_company(
 ):
     company = company_rec["name"]
     ats     = company_rec["ats"]
+    if ats == "workday":
+        raise RuntimeError("Legacy Workday runner is disabled. Use Company apply → Open job and sign in.")
     slug    = company_rec.get("slug", "")
     c_url   = company_rec.get("careers_url", "")
     applied_urls = load_applied_urls(email)
@@ -282,7 +274,7 @@ async def apply_to_company(
             print(f"\n  ⚠  No Workday session found for {company}.")
             print(f"     Applying as guest (slower, more brittle).")
             print(f"     For faster authenticated apply, run once:")
-            print(f"       python3 company_apply.py --company {company.lower()} --setup-workday\n")
+            print(f"       python -m automation.company --company {company.lower()} --setup-workday\n")
         else:
             _log.ok(f"Workday session exists for {company}")
 
@@ -713,7 +705,7 @@ def main():
     if args.list:
         db = load_company_db()
         if not db:
-            print("Company DB is empty. Run: python company_apply.py --add")
+            print("Company DB is empty. Run: python -m automation.company --add")
             return
         active  = applicable_companies(db)
         broken  = needtofix_companies(db)
@@ -760,7 +752,7 @@ def main():
     print(f"\n  Profile: {profile.get('name')} <{email}>")
     profile = ensure_profile_complete(profile, email)
     if args.max_required_years is not None:
-        profile["max_required_years"] = max(0, min(4, args.max_required_years))
+        profile["max_required_years"] = max(0, args.max_required_years)
         _log.var("max_required_years_override", profile["max_required_years"])
 
     # ── Pick company ──────────────────────────────────────────────────────────
@@ -768,7 +760,7 @@ def main():
     company_name = args.company
     if not company_name:
         if not db:
-            print("Company DB is empty. Run: python company_apply.py --add")
+            print("Company DB is empty. Run: python -m automation.company --add")
             sys.exit(1)
         print("\n  Available companies:")
         for _, rec in sorted(db.items(), key=lambda x: x[1]["name"].lower()):
@@ -782,7 +774,7 @@ def main():
     if not company_rec:
         _log.err(f"Company not found in DB: {company_name!r}")
         print(f"\n  '{company_name}' not found in company_careers_db.json.")
-        print("  Run: python company_apply.py --add   to add it.")
+        print("  Run: python -m automation.company --add   to add it.")
         sys.exit(1)
     _log.ok(f"Company found: {company_rec['name']}  ats={company_rec.get('ats')}")
 

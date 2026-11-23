@@ -1,0 +1,13 @@
+---
+description: Implement one feature at a time; update sibling specs before touching another feature
+alwaysApply: true
+---
+
+# Feature independence
+
+Follow [specs/roadmap.md](specs/roadmap.md). One phase = one feature.
+
+- Stay inside the current feature’s spec folder (`plan.md`, `requirements.md`, `validation.md`) and that feature’s screens/routes/workers.
+- Consume shared contracts only: selected customer, Apply Passport, human owns Submit on company ATS. Do not reshape another feature to make this one easier.
+- If this work **must** change another feature: stop, tell the user which feature and why, then update **that** feature’s `plan.md`, `requirements.md`, and `validation.md` (and `specs/roadmap.md` if order or done-when changed) **before** editing that feature’s code.
+- Do not silently edit a sibling spec or mix Dice apply into Company apply (or the reverse).

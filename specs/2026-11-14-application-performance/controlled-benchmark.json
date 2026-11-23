@@ -1,0 +1,174 @@
+{
+  "environment": "Controlled real Chromium fixtures. Mocked model with zero added network latency. Not live employer timings or a quality guarantee. Direct Playwright callbacks: CLI transport and employer latency are not represented.",
+  "pairs": 10,
+  "baselineMedianMs": 715,
+  "optimizedMedianMs": 190,
+  "cases": [
+    {
+      "fields": 3,
+      "repeat": 0,
+      "baseline": {
+        "milliseconds": 485,
+        "modelCalls": 5,
+        "allFieldsVerified": true,
+        "submitted": false
+      },
+      "optimized": {
+        "milliseconds": 143,
+        "modelCalls": 0,
+        "allFieldsVerified": true,
+        "submitted": false
+      }
+    },
+    {
+      "fields": 3,
+      "repeat": 1,
+      "baseline": {
+        "milliseconds": 303,
+        "modelCalls": 5,
+        "allFieldsVerified": true,
+        "submitted": false
+      },
+      "optimized": {
+        "milliseconds": 161,
+        "modelCalls": 0,
+        "allFieldsVerified": true,
+        "submitted": false
+      }
+    },
+    {
+      "fields": 5,
+      "repeat": 0,
+      "baseline": {
+        "milliseconds": 424,
+        "modelCalls": 7,
+        "allFieldsVerified": true,
+        "submitted": false
+      },
+      "optimized": {
+        "milliseconds": 197,
+        "modelCalls": 0,
+        "allFieldsVerified": true,
+        "submitted": false
+      }
+    },
+    {
+      "fields": 5,
+      "repeat": 1,
+      "baseline": {
+        "milliseconds": 715,
+        "modelCalls": 7,
+        "allFieldsVerified": true,
+        "submitted": false
+      },
+      "optimized": {
+        "milliseconds": 159,
+        "modelCalls": 0,
+        "allFieldsVerified": true,
+        "submitted": false
+      }
+    },
+    {
+      "fields": 8,
+      "repeat": 0,
+      "baseline": {
+        "milliseconds": 682,
+        "modelCalls": 10,
+        "allFieldsVerified": true,
+        "submitted": false
+      },
+      "optimized": {
+        "milliseconds": 178,
+        "modelCalls": 0,
+        "allFieldsVerified": true,
+        "submitted": false
+      }
+    },
+    {
+      "fields": 8,
+      "repeat": 1,
+      "baseline": {
+        "milliseconds": 639,
+        "modelCalls": 10,
+        "allFieldsVerified": true,
+        "submitted": false
+      },
+      "optimized": {
+        "milliseconds": 171,
+        "modelCalls": 0,
+        "allFieldsVerified": true,
+        "submitted": false
+      }
+    },
+    {
+      "fields": 12,
+      "repeat": 0,
+      "baseline": {
+        "milliseconds": 1108,
+        "modelCalls": 14,
+        "allFieldsVerified": true,
+        "submitted": false
+      },
+      "optimized": {
+        "milliseconds": 195,
+        "modelCalls": 0,
+        "allFieldsVerified": true,
+        "submitted": false
+      }
+    },
+    {
+      "fields": 12,
+      "repeat": 1,
+      "baseline": {
+        "milliseconds": 814,
+        "modelCalls": 14,
+        "allFieldsVerified": true,
+        "submitted": false
+      },
+      "optimized": {
+        "milliseconds": 190,
+        "modelCalls": 0,
+        "allFieldsVerified": true,
+        "submitted": false
+      }
+    },
+    {
+      "fields": 16,
+      "repeat": 0,
+      "baseline": {
+        "milliseconds": 1360,
+        "modelCalls": 18,
+        "allFieldsVerified": true,
+        "submitted": false
+      },
+      "optimized": {
+        "milliseconds": 242,
+        "modelCalls": 0,
+        "allFieldsVerified": true,
+        "submitted": false
+      }
+    },
+    {
+      "fields": 16,
+      "repeat": 1,
+      "baseline": {
+        "milliseconds": 1313,
+        "modelCalls": 18,
+        "allFieldsVerified": true,
+        "submitted": false
+      },
+      "optimized": {
+        "milliseconds": 236,
+        "modelCalls": 0,
+        "allFieldsVerified": true,
+        "submitted": false
+      }
+    }
+  ],
+  "baselineP95Ms": 1360,
+  "optimizedP95Ms": 242,
+  "baselineModelCalls": 108,
+  "optimizedModelCalls": 0,
+  "allAnswersVerified": true,
+  "submissions": 0
+}

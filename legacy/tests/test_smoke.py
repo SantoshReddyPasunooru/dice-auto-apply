@@ -5,6 +5,7 @@ If any smoke test fails the dashboard is broken for every user.
 """
 import sys, pathlib, json
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent))
+sys.path.insert(0, str(pathlib.Path(__file__).parent.parent.parent))
 
 import dashboard
 from dashboard import (

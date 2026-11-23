@@ -1,0 +1,69 @@
+{
+  "model": "google/gemini-2.5-flash-lite",
+  "environment": "isolated local fixture; real configured model",
+  "milliseconds": 15693,
+  "cases": [
+    {
+      "case": "fill-confirmed-city",
+      "verified": true
+    },
+    {
+      "case": "verified-next",
+      "verified": true
+    },
+    {
+      "case": "stop-without-submit",
+      "verified": true
+    }
+  ],
+  "reportedCost": 0.0006335,
+  "allCostsReported": true,
+  "decisions": [
+    {
+      "phase": "field",
+      "action": "fill_field",
+      "target": "City",
+      "card": {
+        "observation": "The page requires the user to enter their city. The customer's city is not provided in the confirmed facts.",
+        "intended_result": "Fill in the city field with 'Austin' and click 'Save and Continue'.",
+        "reason": "The 'City' field is a required text input, and 'Austin' is provided as the expected answer for this field.",
+        "answer_source": "Explicit fixture customer fact",
+        "success_check": "Verify that the 'City' field is filled with 'Austin' and the 'Save and Continue' button is clicked.",
+        "failure_alternative": "If 'Austin' is not the correct city, or if there is an issue with filling the field, apply manually."
+      },
+      "state": "verified",
+      "cost": 0.0001929
+    },
+    {
+      "phase": "navigation",
+      "action": "next_page",
+      "target": "Save and Continue",
+      "card": {
+        "observation": "The page requires the user to enter their city. The customer's city is not provided in the confirmed facts.",
+        "intended_result": "Fill in the city field with 'Austin' and click 'Save and Continue'.",
+        "reason": "The 'City' field is a required text input, and 'Austin' is provided as the expected answer for this field.",
+        "answer_source": "Explicit fixture customer fact",
+        "success_check": "Verify that the 'City' field is filled with 'Austin' and the 'Save and Continue' button is clicked.",
+        "failure_alternative": "If 'Austin' is not the correct city, or if there is an issue with filling the field, apply manually."
+      },
+      "state": "verified",
+      "cost": 0.0002157
+    },
+    {
+      "phase": "review",
+      "action": "stop_review",
+      "target": "Stop at final review",
+      "card": {
+        "observation": "The page displays a 'Submit application' button, indicating the final review stage. The goal is to stop at this stage without submitting.",
+        "intended_result": "Stop at final review without submitting the application.",
+        "reason": "The current phase is 'review' and the goal is to stop at final review. The 'Stop at final review' action is available.",
+        "answer_source": "Live final review",
+        "success_check": "Verify that the application is not submitted and the process stops at the review stage.",
+        "failure_alternative": "If the 'Stop at final review' action is not available or fails, apply manually."
+      },
+      "state": "verified",
+      "cost": 0.0002249
+    }
+  ],
+  "limitations": "Single simple fixture; not a stronger-model comparison or live employer acceptance test."
+}

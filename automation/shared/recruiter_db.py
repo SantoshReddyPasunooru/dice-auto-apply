@@ -8,7 +8,7 @@ Each recruiter is keyed by email address. Records are upserted on every
 interaction so the file is always up-to-date after each run.
 
 Usage:
-  from recruiter_db import recruiter_db
+  from automation.shared.recruiter_db import recruiter_db
   recruiter_db.upsert(
       email="sarah@acme.com",
       name="Sarah Johnson",
@@ -29,9 +29,9 @@ import re
 import threading
 from datetime import datetime
 from pathlib import Path
+from automation.shared.paths import DATA_DIR
 
-_HERE = Path(__file__).parent
-DB_PATH = _HERE / "recruiters.csv"
+DB_PATH = DATA_DIR / "recruiters.csv"
 
 FIELDS = [
     "email",
@@ -45,6 +45,11 @@ FIELDS = [
     "times_contacted",
     "last_status",      # contacted | replied | interview | rtr | offer | junk
     "notes",
+    "contacted",        # yes | "" — set ONLY by an actual outbound send (see mark_contacted).
+                         # Distinct from times_contacted/last_status, which also get touched
+                         # by passive inbox scanning. This is the cross-profile outreach guardrail:
+                         # every sender account checks it before emailing a recruiter/vendor so
+                         # nobody ever gets double-mailed from two different profiles.
 ]
 
 # Email domains that don't tell us the company name
@@ -193,6 +198,44 @@ class RecruiterDB:
     def get(self, email: str) -> dict | None:
         rec = self._db.get(email.strip().lower())
         return dict(rec) if rec is not None else None
+
+    def was_contacted(self, email: str) -> bool:
+        """True if any sender profile has ever sent this address outbound mail."""
+        rec = self._db.get(email.strip().lower())
+        return bool(rec and rec.get("contacted") == "yes")
+
+    def mark_contacted(self, email: str, channel: str = "", company: str = ""):
+        """
+        Record a successful outbound send. Call this (and only this) right after
+        an email actually goes out — never from passive inbox scanning — so
+        `was_contacted` stays a trustworthy guardrail every sender profile can check
+        before sending, preventing double-mailing the same recruiter/vendor from a
+        different account.
+        """
+        email = email.strip().lower()
+        if not email or "@" not in email:
+            return
+        now = datetime.now().strftime("%Y-%m-%d %H:%M")
+        with self._lock:
+            rec = self._db.get(email)
+            if rec is None:
+                rec = {f: "" for f in FIELDS}
+                rec["email"]      = email
+                rec["first_seen"] = now
+                rec["times_contacted"] = "0"
+                if not rec.get("company"):
+                    rec["company"] = _company_from_email(email)
+                self._db[email] = rec
+            rec["contacted"] = "yes"
+            rec["last_seen"] = now
+            if company and not rec.get("company"):
+                rec["company"] = company
+            if channel:
+                existing = [s.strip() for s in rec.get("source", "").split(",") if s.strip()]
+                if channel not in existing:
+                    existing.append(channel)
+                rec["source"] = ",".join(existing)
+            self._save_locked()
 
     def count(self) -> int:
         return len(self._db)

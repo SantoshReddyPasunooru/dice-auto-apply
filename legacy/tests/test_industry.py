@@ -4,6 +4,7 @@ Tests for _infer_industry and _infer_exp in dashboard.py.
 import pytest
 import sys, pathlib
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent))
+sys.path.insert(0, str(pathlib.Path(__file__).parent.parent.parent))
 
 import dashboard
 _infer_industry = dashboard._infer_industry

@@ -26,6 +26,7 @@ import random
 import re
 from datetime import datetime
 from pathlib import Path
+from automation.shared.paths import DATA_DIR, LOG_DIR
 from urllib.parse import urlparse
 
 from dotenv import load_dotenv
@@ -33,8 +34,25 @@ from playwright.async_api import (
     async_playwright, Page, Browser, BrowserContext,
     TimeoutError as PlaywrightTimeoutError,
 )
-import gmail_sender
-from job_eligibility import early_career_rejection_reason
+from automation.dice.job_details import append_application, read_job_details
+from automation.dice.search import build_search_url, normalize_posted_date, split_queries
+from automation.dice.title_lists import (
+    LEARNED_FILE,
+    load_title_lists,
+    merge_title_lists,
+    record_low_relevance_skip,
+)
+from automation.dice.start_guard import (
+    START_PREFIX, NO_EMBEDDINGS, StartBlocked, prepare_relevance, resume_text_for,
+)
+from automation.resume.skills import ats_rejection_reason
+from automation.gmail import sender as gmail_sender
+from automation.shared.job_eligibility import (
+    allowed_required_years,
+    dice_rejection_reason,
+    excluded_title_reason,
+    included_title_match,
+)
 
 load_dotenv()
 
@@ -67,7 +85,7 @@ def _build_search_url() -> str:
 
 SEARCH_URL = _build_search_url()
 
-CSV_FILE    = Path(__file__).parent / "applied_jobs.csv"  # overridden per profile in run()
+CSV_FILE    = DATA_DIR / "applied_jobs.csv"  # overridden per profile in run()
 CSV_HEADERS = ["timestamp", "job_title", "company", "location", "job_url", "status"]
 
 # URLs we've successfully applied to in this session (loaded from CSV at startup)
@@ -76,7 +94,7 @@ APPLIED_URLS: set[str] = set()
 OLLAMA_TEXT_MODEL = "gemma2:2b"
 OLLAMA_VISION_MODEL: str | None = None   # auto-detected at startup
 
-PROFILES_JSON = Path(__file__).parent / "profiles.json"
+PROFILES_JSON = DATA_DIR / "profiles.json"
 
 
 def _profile_session_dir(email: str) -> Path:
@@ -136,10 +154,11 @@ PROFILE_CONTEXT = (
 
 _PROFILE_YEARS: int = 8   # updated per-profile in load_profile()
 _PROFILE_MAX_REQUIRED_YEARS: int = 4
-_PROFILE_EXPERIENCE_LEVELS: list[str] = ["intern", "new_grad", "early_career", "entry"]
+_PROFILE_EXPERIENCE_LEVELS: list[str] = []
 
 stats = {"applied": 0, "skipped": 0, "errors": 0}
 DEBUG_SHOT_TAKEN   = False
+RECRUITER_CONTACTS: dict[str, bool] = {}   # recruiter email → emailed, for the job being processed
 
 
 # ── Profile loader ──────────────────────────────────────────────────────────
@@ -269,10 +288,10 @@ def load_profile(email: str, force_setup: bool = False):
         saved = _prompt_profile_setup(email, saved)
 
     _PROFILE_YEARS  = int(saved.get("years_experience", 8))
-    _PROFILE_MAX_REQUIRED_YEARS = int(saved.get("max_required_years", 4))
-    _PROFILE_EXPERIENCE_LEVELS = saved.get(
-        "experience_levels", ["intern", "new_grad", "early_career", "entry"]
+    _PROFILE_MAX_REQUIRED_YEARS = int(
+        saved.get("max_required_years", allowed_required_years(_PROFILE_YEARS))
     )
+    _PROFILE_EXPERIENCE_LEVELS = saved.get("experience_levels", [])
     SENDER_NAME     = saved.get("name", SENDER_NAME)
     PROFILE_CONTEXT = saved.get("summary", PROFILE_CONTEXT)
 
@@ -1402,6 +1421,7 @@ async def _email_recruiter_if_found(page: Page, title: str, company: str, url: s
                 job_url=url,
                 sender_email=DICE_EMAIL,
             )
+            RECRUITER_CONTACTS[addr.lower()] = sent or addr.lower() in gmail_sender.SENT_EMAILS
             if sent:
                 print(f"      → [Gmail] Outreach sent to {addr}")
             else:
@@ -1463,7 +1483,7 @@ async def apply_to_job(page: Page, title: str, company: str, location: str, url:
     if state == "timeout":
         if not DEBUG_SHOT_TAKEN:
             DEBUG_SHOT_TAKEN = True
-            shot = str(Path(__file__).parent / "debug_job_page.png")
+            shot = str(LOG_DIR / "debug_job_page.png")
             await page.screenshot(path=shot)
             print(f"    [debug] Page timed out → {shot}")
         return "error: apply button not found (timeout)"
@@ -1490,7 +1510,7 @@ async def apply_to_job(page: Page, title: str, company: str, location: str, url:
     if not clicked:
         if not DEBUG_SHOT_TAKEN:
             DEBUG_SHOT_TAKEN = True
-            shot = str(Path(__file__).parent / "debug_job_page.png")
+            shot = str(LOG_DIR / "debug_job_page.png")
             await page.screenshot(path=shot)
             print(f"    [debug] Apply button not found → {shot}")
         return "error: apply button not found"
@@ -1643,7 +1663,7 @@ async def apply_to_job(page: Page, title: str, company: str, location: str, url:
     if await page_shows_applied(page):
         return "applied"
 
-    shot = str(Path(__file__).parent / "debug_wizard_stall.png")
+    shot = str(LOG_DIR / "debug_wizard_stall.png")
     await page.screenshot(path=shot)
     try:
         btns = await page.locator("button").all_text_contents()
@@ -1667,7 +1687,7 @@ async def get_job_cards(page: Page) -> list[dict]:
             timeout=20000,
         )
     except PlaywrightTimeoutError:
-        await page.screenshot(path=str(Path(__file__).parent / "debug_no_cards.png"))
+        await page.screenshot(path=str(LOG_DIR / "debug_no_cards.png"))
         print(f"  WARNING: No cards found. URL: {page.url}")
         return []
 
@@ -1753,7 +1773,13 @@ async def get_job_cards(page: Page) -> list[dict]:
 #  MAIN LOOP
 # ══════════════════════════════════════════════════════════════════════════════
 
-async def process_jobs(page: Page, cards: list[dict]):
+async def process_jobs(page: Page, cards: list[dict], scorer, min_relevance: float,
+                      exclude_words: list[str], seen_urls: set[str],
+                      exclude_titles: list[str] | None = None,
+                      include_titles: list[str] | None = None,
+                      session_dir: Path | None = None,
+                      resume_text: str = "",
+                      min_ats: float = 0.70):
     total = len(cards)
     for idx, card in enumerate(cards, 1):
         title    = card["title"]
@@ -1761,9 +1787,22 @@ async def process_jobs(page: Page, cards: list[dict]):
         location = card.get("location", "")
         url      = card["url"]
         label    = f"[{idx}/{total}]"
+        seen_urls.add(url)
 
-        rejection_reason = early_career_rejection_reason(
-            title, max_required_years=_PROFILE_MAX_REQUIRED_YEARS,
+        rejection_reason = excluded_title_reason(title, exclude_titles)
+        if rejection_reason:
+            print(f"  {label} ⏭️  Skipped: {title[:65]} — {rejection_reason}")
+            log_application(title, company, location, url, f"skipped - {rejection_reason}")
+            stats["skipped"] += 1
+            continue
+
+        included = included_title_match(title, include_titles)
+        if included:
+            print(f"  {label} ✓  Title include: {title[:65]} — {included}")
+
+        rejection_reason = dice_rejection_reason(
+            title, exclude_words=exclude_words,
+            max_required_years=_PROFILE_MAX_REQUIRED_YEARS,
             allowed_levels=_PROFILE_EXPERIENCE_LEVELS,
         )
         if rejection_reason:
@@ -1791,9 +1830,10 @@ async def process_jobs(page: Page, cards: list[dict]):
             description = await page.locator("body").inner_text(timeout=5000)
         except Exception:
             description = ""
-        rejection_reason = early_career_rejection_reason(
-            title, description, _PROFILE_MAX_REQUIRED_YEARS,
-            _PROFILE_EXPERIENCE_LEVELS,
+        rejection_reason = dice_rejection_reason(
+            title, description, exclude_words=exclude_words,
+            max_required_years=_PROFILE_MAX_REQUIRED_YEARS,
+            allowed_levels=_PROFILE_EXPERIENCE_LEVELS,
         )
         if rejection_reason:
             print(f"  {label} ⏭️  Skipped: {title[:65]} — {rejection_reason}")
@@ -1801,8 +1841,39 @@ async def process_jobs(page: Page, cards: list[dict]):
             stats["skipped"] += 1
             continue
 
-        # Resolve company from the job detail page (search cards often miss it)
-        company = await _resolve_company(page, company)
+        ats_reason = ats_rejection_reason(resume_text, title, description, min_ats=min_ats)
+        if ats_reason:
+            print(f"  {label} ⏭️  Skipped: {title[:65]} — {ats_reason}")
+            log_application(title, company, location, url, f"skipped - {ats_reason}")
+            stats["skipped"] += 1
+            continue
+
+        try:
+            score, target = scorer.score(title, description)
+        except Exception:
+            print(START_PREFIX + NO_EMBEDDINGS)
+            raise SystemExit(2)
+        if score < min_relevance:
+            reason = f"low relevance ({score:.2f} vs {target})"
+            print(f"  {label} ⏭️  Skipped: {title[:65]} — {reason}")
+            log_application(title, company, location, url, f"skipped - {reason}")
+            if session_dir is not None:
+                learned = record_low_relevance_skip(
+                    title, url, session_dir, include_titles, exclude_titles,
+                )
+                if learned:
+                    if exclude_titles is not None and learned not in exclude_titles:
+                        exclude_titles.append(learned)
+                    print(f"  {label} 📝  learned exclude: {learned} (3 low-relevance skips)")
+            stats["skipped"] += 1
+            continue
+        relevance_note = f"relevance {score:.2f} vs {target}"
+
+        # Resolve company/location from the job detail page (search cards often miss them)
+        details = await read_job_details(page)
+        company = await _resolve_company(page, company or details["company"])
+        location = location or details["location"]
+        RECRUITER_CONTACTS.clear()
 
         # ── Apply with one automatic retry on transient errors ────────────
         status = "error: unknown"
@@ -1824,8 +1895,20 @@ async def process_jobs(page: Page, cards: list[dict]):
         log_application(title, company, location, url, status)
 
         if status == "applied":
-            print(f"  {label} ✅  Applied: {title[:65]}")
+            print(f"  {label} ✅  Applied: {title[:65]} — {relevance_note}")
             stats["applied"] += 1
+            try:
+                append_application(CSV_FILE.parent, {
+                    "company": company,
+                    "role": title,
+                    "location": location,
+                    "work_type": details["work_type"],
+                    "job_url": url,
+                    "recruiter_email": ", ".join(RECRUITER_CONTACTS),
+                    "email_sent": any(RECRUITER_CONTACTS.values()),
+                })
+            except OSError as e:
+                print(f"      → [Session] could not record details: {e}")
         elif "skipped" in status or "external" in status:
             print(f"  {label} ⏭️  Skipped: {title[:65]} — {status}")
             stats["skipped"] += 1
@@ -1978,25 +2061,22 @@ def prompt_settings() -> dict:
 async def run(profile_email: str = "", query: str | None = None,
               posted_date: str | None = None, easy_apply: bool | None = None,
               experience_levels: list[str] | None = None,
-              max_required_years: int | None = None):
+              max_required_years: int | None = None,
+              exclude_words: list[str] | None = None,
+              exclude_titles: list[str] | None = None,
+              include_titles: list[str] | None = None,
+              work_types: list[str] | None = None,
+              min_relevance: float = 0.55,
+              min_ats: float = 0.70,
+              target_roles: str = ""):
     caps = detect_capabilities()
     print_capabilities(caps)
 
     if profile_email:
-        # Non-interactive mode: build settings from CLI args + env defaults
-        from urllib.parse import quote_plus
-        _q  = query       if query       is not None else SEARCH_QUERY
-        _pd = posted_date if posted_date is not None else POSTED_DATE
-        _ea = easy_apply  if easy_apply  is not None else EASY_APPLY
-
+        _q  = query if query is not None else SEARCH_QUERY
+        _pd = normalize_posted_date(posted_date, fallback=POSTED_DATE)
+        _ea = easy_apply if easy_apply is not None else EASY_APPLY
         session_dir = _profile_session_dir(profile_email)
-
-        url = f"https://www.dice.com/jobs?q={quote_plus(_q)}&pageSize=20"
-        if _ea:
-            url += "&filters.easyApply=true"
-        if _pd:
-            url += f"&filters.postedDate={_pd}"
-
         date_options = {"ONE":"Today","THREE":"Last 3 days","SEVEN":"Last 7 days",
                         "THIRTY":"Last 30 days","":"Any time"}
         settings = {
@@ -2005,25 +2085,39 @@ async def run(profile_email: str = "", query: str | None = None,
             "query":         _q,
             "posted_date":   _pd,
             "easy_apply":    _ea,
-            "search_url":    url,
+            "work_types":    work_types or [],
             "date_label":    date_options.get(_pd, "Any time"),
             "easy_label":    "Easy Apply only" if _ea else "All jobs",
         }
         print(f"  [non-interactive] Profile: {profile_email}  Query: {_q}")
     else:
-        # Interactive setup prompt
         settings = prompt_settings()
+        settings["work_types"] = work_types or []
 
-    search_url    = settings["search_url"]
     session_dir   = settings["session_dir"]
     date_label    = settings["date_label"]
     easy_label    = settings["easy_label"]
     query         = settings["query"]
     profile_email = settings["profile_email"]
+    posted_date   = settings["posted_date"]
+    easy_apply    = settings["easy_apply"]
+    work_types    = settings.get("work_types") or []
+    exclude_words = exclude_words or []
+    seed_lists = load_title_lists()
+    if exclude_titles:
+        seed_lists["exclude"] = list(exclude_titles)
+    if include_titles:
+        seed_lists["include"] = list(include_titles)
+    title_lists = merge_title_lists(seed_lists, load_title_lists(session_dir / LEARNED_FILE))
+    exclude_titles = list(title_lists["exclude"])
+    include_titles = list(title_lists["include"])
+    if exclude_titles:
+        print(f"  Title exclude: {', '.join(exclude_titles)}")
+    if include_titles:
+        print(f"  Title include: {', '.join(include_titles)}")
 
-    # Per-profile CSV and tracker
     global CSV_FILE, DICE_EMAIL, _PROFILE_EXPERIENCE_LEVELS, _PROFILE_MAX_REQUIRED_YEARS
-    DICE_EMAIL = profile_email or DICE_EMAIL   # override with profile-specific email
+    DICE_EMAIL = profile_email or DICE_EMAIL
     CSV_FILE = session_dir / "applied_jobs.csv"
     ensure_csv()
     load_applied_urls()
@@ -2031,7 +2125,17 @@ async def run(profile_email: str = "", query: str | None = None,
     if experience_levels is not None:
         _PROFILE_EXPERIENCE_LEVELS = experience_levels
     if max_required_years is not None:
-        _PROFILE_MAX_REQUIRED_YEARS = max(0, min(4, max_required_years))
+        _PROFILE_MAX_REQUIRED_YEARS = max(
+            allowed_required_years(_PROFILE_YEARS), max(0, int(max_required_years))
+        )
+        print(f"  Max required years: {_PROFILE_MAX_REQUIRED_YEARS} (resume {_PROFILE_YEARS} + 2)")
+    try:
+        scorer = prepare_relevance(DICE_EMAIL, target_roles)
+    except StartBlocked as err:
+        print(str(err))
+        raise SystemExit(2)
+    resume_text = resume_text_for(DICE_EMAIL)
+    print(f"  ATS minimum: {min_ats:.2f} (before embeddings)")
     gmail_sender.init_gmail(session_dir, sender_name=SENDER_NAME,
                             sender_email=DICE_EMAIL, resume_path=RESUME_PATH)
 
@@ -2054,31 +2158,40 @@ async def run(profile_email: str = "", query: str | None = None,
             browser, context, page = await launch_login(pw)
 
         try:
-            print(f"Searching: \"{query}\" | {easy_label} | Posted: {date_label}\n")
-            page_num = 1
+            queries = split_queries(query, fallback=SEARCH_QUERY)
+            seen_urls: set[str] = set()
+            print(f"Searching: {', '.join(queries)} | {easy_label} | Posted: {date_label}\n")
+            for q in queries:
+                search_url = build_search_url(q, bool(easy_apply), posted_date or "", work_types)
+                print(f"\n{'═'*55}\n  Query: {q}\n{'═'*55}")
+                page_num = 1
+                while True:
+                    paged_url = search_url if page_num == 1 else f"{search_url}&page={page_num}"
+                    print(f"\n{'─'*55}")
+                    print(f"  Page {page_num}")
+                    print(f"{'─'*55}")
+                    await page.goto(paged_url, wait_until="domcontentloaded")
+                    await asyncio.sleep(2)
 
-            while True:
-                paged_url = search_url if page_num == 1 else f"{search_url}&page={page_num}"
-                print(f"\n{'─'*55}")
-                print(f"  Page {page_num}")
-                print(f"{'─'*55}")
-                await page.goto(paged_url, wait_until="domcontentloaded")
-                await asyncio.sleep(2)
+                    cards = [card for card in await get_job_cards(page) if card.get("url") not in seen_urls]
+                    if not cards:
+                        print("  No jobs found — done." if page_num == 1 else "\nNo more pages. Done.")
+                        break
 
-                cards = await get_job_cards(page)
-                if not cards:
-                    print("  No jobs found — done.")
-                    break
+                    await process_jobs(
+                        page, cards, scorer, min_relevance, exclude_words, seen_urls,
+                        exclude_titles=exclude_titles, include_titles=include_titles,
+                        session_dir=session_dir,
+                        resume_text=resume_text,
+                        min_ats=min_ats,
+                    )
 
-                await process_jobs(page, cards)
-
-                # Check next page
-                page_num += 1
-                await page.goto(f"{search_url}&page={page_num}", wait_until="domcontentloaded")
-                await asyncio.sleep(1.5)
-                if await page.locator("a[href*='/job-detail/']").count() == 0:
-                    print("\nNo more pages. Done.")
-                    break
+                    page_num += 1
+                    await page.goto(f"{search_url}&page={page_num}", wait_until="domcontentloaded")
+                    await asyncio.sleep(1.5)
+                    if await page.locator("a[href*='/job-detail/']").count() == 0:
+                        print("\nNo more pages. Done.")
+                        break
 
         except Exception as e:
             print(f"\nFatal error: {e}")
@@ -2114,7 +2227,7 @@ async def run(profile_email: str = "", query: str | None = None,
 
 async def login_only(profile_email: str = ""):
     """
-    Login-only mode (python3 main.py --login).
+    Login-only mode (python -m automation.dice.main --login).
     Opens the browser and keeps it open until Dice authentication completes.
     Lets you log in or verify the saved session at your own pace.
     """
@@ -2191,7 +2304,7 @@ async def login_only(profile_email: str = ""):
 
         _mark_dice_session_ready(session_dir)
         print(f"\n✅  Session saved for '{_profile_label(session_dir)}'.")
-        print("    Run  python3 main.py  to start applying.\n")
+        print("    Run  python -m automation.dice.main  to start applying.\n")
         try:
             await context.close()
         except Exception:
@@ -2204,10 +2317,17 @@ if __name__ == "__main__":
     ap.add_argument("--login",   action="store_true")
     ap.add_argument("--profile", default="")
     ap.add_argument("--query",   default="")
-    ap.add_argument("--date",    default="")
+    ap.add_argument("--date",    default=None)
     ap.add_argument("--easy-apply", dest="easy_apply", default=None)
     ap.add_argument("--experience-levels", default="")
     ap.add_argument("--max-required-years", type=int, default=None)
+    ap.add_argument("--exclude", default="")
+    ap.add_argument("--exclude-titles", default="")
+    ap.add_argument("--include-titles", default="")
+    ap.add_argument("--work-types", default="")
+    ap.add_argument("--min-relevance", type=float, default=0.55)
+    ap.add_argument("--min-ats", type=float, default=0.70)
+    ap.add_argument("--target-roles", default="")
     args, _ = ap.parse_known_args()
 
     if args.login:
@@ -2215,11 +2335,18 @@ if __name__ == "__main__":
     elif args.profile:
         asyncio.run(run(profile_email=args.profile,
                         query=args.query or None,
-                        posted_date=args.date or None,
+                        posted_date=args.date if args.date is not None else None,
                         easy_apply=(args.easy_apply.lower() in ("true","yes","1")
                                     if args.easy_apply is not None else None),
                         experience_levels=([level for level in args.experience_levels.split(",") if level]
                                            if args.experience_levels else None),
-                        max_required_years=args.max_required_years))
+                        max_required_years=args.max_required_years,
+                        exclude_words=split_queries(args.exclude),
+                        exclude_titles=split_queries(args.exclude_titles),
+                        include_titles=split_queries(args.include_titles),
+                        work_types=[part for part in args.work_types.split(",") if part],
+                        min_relevance=args.min_relevance,
+                        min_ats=args.min_ats,
+                        target_roles=args.target_roles))
     else:
         asyncio.run(run())

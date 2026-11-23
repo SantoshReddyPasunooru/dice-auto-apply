@@ -12,4 +12,4 @@ playwright install chromium --quiet
 
 echo ""
 echo "✓ Update complete."
-echo "  Run: python web_dashboard.py --profile your@gmail.com"
+echo "  Run: npm run dev --prefix backend  and  npm run dev --prefix frontend"

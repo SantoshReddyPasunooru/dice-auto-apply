@@ -3,7 +3,7 @@
 apply_logger.py — Centralized, structured debug logger for the job automation system.
 
 Usage:
-    from apply_logger import log
+    from automation.shared.apply_logger import log
 
     log.fn("filter_jobs", keywords=keywords, experience=experience)
     log.var("url_before", url_before)
@@ -27,12 +27,13 @@ import traceback
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from automation.shared.paths import LOG_DIR
 from typing import Any
 
 
 # ── Constants ──────────────────────────────────────────────────────────────────
 
-_LOG_DIR  = Path(__file__).parent / "debug_logs"
+_LOG_DIR  = LOG_DIR
 _LOG_DIR.mkdir(exist_ok=True)
 
 _SESSION_TS = datetime.now().strftime("%Y%m%d_%H%M%S")

@@ -6,7 +6,7 @@ import pytest
 import sys, pathlib
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent))
 
-from linkedin_outreach import is_job_post, is_experience_match, extract_email
+from automation.linkedin.outreach import is_job_post, is_experience_match, extract_email
 
 
 class TestIsJobPost:

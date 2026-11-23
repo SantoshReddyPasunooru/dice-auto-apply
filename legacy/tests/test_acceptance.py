@@ -23,6 +23,7 @@ Business requirements tested:
 import csv, json, sys, pathlib
 from datetime import datetime, timedelta
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent))
+sys.path.insert(0, str(pathlib.Path(__file__).parent.parent.parent))
 
 import dashboard
 from dashboard import (

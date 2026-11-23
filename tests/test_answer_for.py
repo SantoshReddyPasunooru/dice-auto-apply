@@ -5,7 +5,7 @@ import pytest
 import sys, pathlib
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent))
 
-from company_apply import answer_for
+from automation.company import answer_for
 
 EMAIL = "santoshpasunoorureddy@gmail.com"
 

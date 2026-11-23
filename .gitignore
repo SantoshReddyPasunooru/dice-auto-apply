@@ -1,25 +1,26 @@
-# Secrets & credentials
-.env
-gmail_credentials.json
-gmail_token*.json
+# Node app
+node_modules/
+frontend/dist/
+backend/data/
 
-# Personal data (per-profile, never commit)
-profiles.json
-resumes.json
-applied_jobs.csv
-sent_emails.csv
-linkedin_config.json
-linkedin_sent.csv
+# Machine-local data: profiles, credentials, job history, logs, browser state, backups
+data/
+
+# Secrets
+.env
 
 # Debug artifacts
 debug_*.png
 debug_*.html
+.playwright-cli/
+.playwright-mcp/
+backend/.playwright-cli/
 
 # Python
 __pycache__/
 *.pyc
 *.pyo
+.pytest_cache/
 
 # macOS
 .DS_Store
-recruiters.csv

@@ -1,0 +1,19 @@
+{
+  "model": "google/gemini-2.5-flash-lite",
+  "environment": "Isolated real-browser fixture; actual configured model; no customer data or application submission.",
+  "proposedMappings": [
+    {
+      "question": "Phone Device Type",
+      "action": "request_help"
+    },
+    {
+      "question": "Country",
+      "action": "request_help"
+    },
+    {
+      "question": "Availability",
+      "action": "request_help"
+    }
+  ],
+  "error": "Model mapping did not match expected fixture answer for Phone Device Type"
+}

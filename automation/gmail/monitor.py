@@ -21,6 +21,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
+from automation.shared.paths import DATA_DIR
 from typing import Optional
 
 from dotenv import load_dotenv
@@ -32,15 +33,14 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-import gmail_sender
-from recruiter_db import recruiter_db
+from automation.gmail import sender as gmail_sender
+from automation.shared.recruiter_db import recruiter_db
 
 load_dotenv()
 
-_HERE         = Path(__file__).parent
-PROFILES_JSON = _HERE / "profiles.json"
-RESUMES_JSON  = _HERE / "resumes.json"
-APPLIED_CSV   = _HERE / "applied_jobs.csv"
+PROFILES_JSON = DATA_DIR / "profiles.json"
+RESUMES_JSON  = DATA_DIR / "resumes.json"
+APPLIED_CSV   = DATA_DIR / "applied_jobs.csv"
 OLLAMA_MODEL  = "gemma2:2b"
 
 POLL_INTERVAL   = 1      # seconds between history polls (incremental — cheap)
@@ -1320,6 +1320,35 @@ async def _run_monitor(target_emails: list[str]):
     await asyncio.gather(*monitor_coros, _dashboard_loop())
 
 
+def _authorize_only(email: str) -> int:
+    all_profiles: dict = {}
+    if PROFILES_JSON.exists():
+        try:
+            all_profiles = json.loads(PROFILES_JSON.read_text())
+        except Exception:
+            pass
+    session_dir = _profile_session_dir(email)
+    sender = gmail_sender.GmailSender()
+    resume_path = ""
+    if RESUMES_JSON.exists():
+        try:
+            resume_path = json.loads(RESUMES_JSON.read_text()).get(email, {}).get("default_resume", "")
+        except Exception:
+            pass
+    sender.init(
+        profile_dir=session_dir,
+        sender_name=all_profiles.get(email, {}).get("name", "Applicant"),
+        sender_email=email,
+        resume_path=resume_path,
+    )
+    service = sender.get_service()
+    if service:
+        print(f"Gmail authorization complete for {email}")
+        return 0
+    print(f"Gmail authorization failed for {email}")
+    return 1
+
+
 if __name__ == "__main__":
     target: list[str] = []
 
@@ -1337,6 +1366,9 @@ if __name__ == "__main__":
     if not target:
         print("No profiles found. Add entries to profiles.json first.")
         sys.exit(1)
+
+    if "--authorize-only" in sys.argv:
+        sys.exit(_authorize_only(target[0]))
 
     print(f"Starting Gmail monitor for {len(target)} profile(s): {', '.join(target)}")
     print("Press Ctrl+C to stop.\n")

@@ -162,6 +162,9 @@ legend{padding:0 8px;font-size:12px;font-weight:700;text-transform:uppercase;let
   <div class="nav-item" onclick="switchTab('companies_apply')">
     <span class="icon">🏢</span><span class="label">Companies</span>
   </div>
+  <div class="nav-item" onclick="switchTab('resume_tailor')">
+    <span class="icon">📝</span><span class="label">Resume Tailor</span>
+  </div>
   <div class="nav-item" onclick="switchTab('profile')">
     <span class="icon">👤</span><span class="label">Profile</span>
   </div>
@@ -649,6 +652,94 @@ legend{padding:0 8px;font-size:12px;font-weight:700;text-transform:uppercase;let
     </div>
   </div>
 
+  <!-- RESUME TAILOR -->
+  <div id="sec-resume_tailor" class="section">
+    <div class="page-title">📝 Resume Tailor</div>
+
+    <div class="card" style="margin-bottom:16px">
+      <div class="card-title">Job Details</div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:12px">
+        <div>
+          <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:4px">Target Company *</label>
+          <input id="rt-company" type="text" placeholder="e.g. Randstad" style="width:100%;background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:7px 10px;color:var(--text);font-size:14px">
+        </div>
+        <div>
+          <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:4px">Job Title (optional, inferred from JD if blank)</label>
+          <input id="rt-title" type="text" placeholder="e.g. Senior AI/ML Engineer" style="width:100%;background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:7px 10px;color:var(--text);font-size:14px">
+        </div>
+      </div>
+      <div style="margin-bottom:12px">
+        <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:4px">Current-Employer Persona (optional override — leave blank to let the local LLM pick a competitor)</label>
+        <input id="rt-client" type="text" list="rt-client-list" placeholder="auto-pick a competitor" style="width:100%;background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:7px 10px;color:var(--text);font-size:14px">
+        <datalist id="rt-client-list"></datalist>
+      </div>
+      <div>
+        <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:4px">Job Description *</label>
+        <textarea id="rt-jd" rows="8" placeholder="Paste the job description here…" style="width:100%;background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:8px 10px;color:var(--text);font-size:13px;font-family:inherit;resize:vertical"></textarea>
+      </div>
+      <div class="ctrl-row" style="margin-top:12px">
+        <button id="rt-generate-btn" class="btn btn-primary" onclick="rtGeneratePreview()">✨ Generate Preview</button>
+      </div>
+      <div id="rt-status" style="margin-top:8px;color:var(--muted);font-size:12px"></div>
+    </div>
+
+    <div id="rt-preview-card" class="card" style="margin-bottom:16px;display:none">
+      <div class="card-title">Review &amp; Edit (nothing is saved until you click Save Resume)</div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:12px">
+        <div>
+          <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:4px">Current-Employer Persona</label>
+          <input id="rt-p-client" type="text" style="width:100%;background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:7px 10px;color:var(--text);font-size:14px">
+        </div>
+        <div>
+          <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:4px">Role Title</label>
+          <input id="rt-p-role" type="text" style="width:100%;background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:7px 10px;color:var(--text);font-size:14px">
+        </div>
+      </div>
+      <div style="margin-bottom:12px">
+        <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:4px">Professional Summary</label>
+        <textarea id="rt-p-summary" rows="3" style="width:100%;background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:8px 10px;color:var(--text);font-size:13px;font-family:inherit;resize:vertical"></textarea>
+      </div>
+      <div style="margin-bottom:12px">
+        <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:4px">Languages and AI</label>
+        <input id="rt-p-skills-ai" type="text" style="width:100%;background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:7px 10px;color:var(--text);font-size:13px">
+      </div>
+      <div style="margin-bottom:12px">
+        <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:4px">Cloud and Delivery</label>
+        <input id="rt-p-skills-cloud" type="text" style="width:100%;background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:7px 10px;color:var(--text);font-size:13px">
+      </div>
+      <div style="margin-bottom:12px">
+        <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:4px">Engineering</label>
+        <input id="rt-p-skills-eng" type="text" style="width:100%;background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:7px 10px;color:var(--text);font-size:13px">
+      </div>
+      <div id="rt-p-bullets"></div>
+      <div class="ctrl-row" style="margin-top:12px">
+        <button class="btn btn-ghost" onclick="rtGeneratePreview()">↻ Regenerate</button>
+        <button id="rt-save-btn" class="btn btn-primary" onclick="rtSaveResume()">💾 Save Resume (.docx + .pdf)</button>
+      </div>
+      <div id="rt-save-status" style="margin-top:8px;color:var(--muted);font-size:12px"></div>
+    </div>
+
+    <div>
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
+        <div class="card-title" style="margin:0">Previously Generated</div>
+        <button class="btn btn-ghost btn-sm" onclick="loadResumeTailorHistory()">↻ Refresh</button>
+      </div>
+      <div style="overflow-x:auto;border-radius:10px;border:1px solid var(--border)">
+        <table style="width:100%;border-collapse:collapse;font-size:13px">
+          <thead>
+            <tr style="background:var(--surface2);color:var(--text-muted);text-align:left">
+              <th style="padding:10px 14px;font-weight:600">Company</th>
+              <th style="padding:10px 14px;font-weight:600">Current-Employer Persona Used</th>
+            </tr>
+          </thead>
+          <tbody id="rt-history-tbody">
+            <tr><td colspan="2" style="padding:20px;text-align:center;color:var(--text-muted)">Loading…</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
   <!-- PROFILE -->
   <div id="sec-profile" class="section">
     <div class="page-title">👤 Profile</div>
@@ -877,8 +968,9 @@ function switchTab(name) {
   document.querySelectorAll('.nav-item').forEach(n => {
     if (n.getAttribute('onclick').includes("'" + name + "'")) n.classList.add('active');
   });
-  if (name !== 'home' && name !== 'profile') connectStream(name);
+  if (name !== 'home' && name !== 'profile' && name !== 'resume_tailor') connectStream(name);
   if (name === 'profile') { loadProfile(); loadResumes(); }
+  if (name === 'resume_tailor') { rtLoadEmployers(); loadResumeTailorHistory(); }
   if (name === 'companies_apply') { loadCompanies(); loadCompanyGroups(); loadCompanyJobs(); }
   if (name === 'dice_apply') loadJobs();
   if (name === 'handshake_apply') { connectStream('handshake_apply'); loadHandshakeJobs(); }
@@ -1258,6 +1350,124 @@ function loadCompanyJobs() {
         <td style="padding:9px 14px"><span style="color:${statusColor};font-weight:600">${escHtml(statusLabel)}</span></td>
       </tr>`;
     }).join('');
+  });
+}
+
+// ── Resume Tailor ───────────────────────────────────────────────────────────
+let rtLastFields = null;
+
+function rtLoadEmployers() {
+  fetch('/api/resume-tailor/employers').then(r => r.json()).then(names => {
+    document.getElementById('rt-client-list').innerHTML =
+      names.map(n => `<option value="${escHtml(n)}">`).join('');
+  });
+}
+
+function rtGeneratePreview() {
+  const company = document.getElementById('rt-company').value.trim();
+  const jdText  = document.getElementById('rt-jd').value.trim();
+  const status  = document.getElementById('rt-status');
+  if (!company || !jdText) {
+    status.textContent = 'Target company and job description are required.';
+    status.style.color = '#f87171';
+    return;
+  }
+  const btn = document.getElementById('rt-generate-btn');
+  btn.disabled = true;
+  status.style.color = 'var(--muted)';
+  status.textContent = '⏳ Generating with local LLM… this can take 30-60s.';
+  document.getElementById('rt-preview-card').style.display = 'none';
+
+  fetch('/api/resume-tailor/preview', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      company,
+      job_title: document.getElementById('rt-title').value.trim(),
+      client_name: document.getElementById('rt-client').value.trim(),
+      jd_text: jdText,
+    }),
+  }).then(r => r.json()).then(fields => {
+    btn.disabled = false;
+    if (fields.error || fields.ok === false) {
+      status.textContent = '✗ Generation failed — check that Ollama is running (localhost:11434) and try again.';
+      status.style.color = '#f87171';
+      return;
+    }
+    status.textContent = '✓ Generated. Review and edit below before saving.';
+    status.style.color = '#4ade80';
+    rtLastFields = fields;
+    document.getElementById('rt-p-client').value = fields.client_name || '';
+    document.getElementById('rt-p-role').value = fields.role_title || '';
+    document.getElementById('rt-p-summary').value = fields.summary || '';
+    document.getElementById('rt-p-skills-ai').value = fields.skills_ai || '';
+    document.getElementById('rt-p-skills-cloud').value = fields.skills_cloud || '';
+    document.getElementById('rt-p-skills-eng').value = fields.skills_engineering || '';
+    const bulletsDiv = document.getElementById('rt-p-bullets');
+    bulletsDiv.innerHTML = (fields.bullets || ['', '', '', '', '']).map((b, i) => `
+      <div style="margin-bottom:10px">
+        <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:4px">Bullet ${i + 1}</label>
+        <textarea id="rt-p-bullet-${i}" rows="2" style="width:100%;background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:7px 10px;color:var(--text);font-size:13px;font-family:inherit;resize:vertical">${escHtml(b)}</textarea>
+      </div>`).join('');
+    document.getElementById('rt-preview-card').style.display = 'block';
+  }).catch(() => {
+    btn.disabled = false;
+    status.textContent = '✗ Request failed.';
+    status.style.color = '#f87171';
+  });
+}
+
+function rtSaveResume() {
+  const company = document.getElementById('rt-company').value.trim();
+  const fields = {
+    target_company: company,
+    client_name: document.getElementById('rt-p-client').value.trim(),
+    role_title: document.getElementById('rt-p-role').value.trim(),
+    summary: document.getElementById('rt-p-summary').value.trim(),
+    skills_ai: document.getElementById('rt-p-skills-ai').value.trim(),
+    skills_cloud: document.getElementById('rt-p-skills-cloud').value.trim(),
+    skills_engineering: document.getElementById('rt-p-skills-eng').value.trim(),
+    bullets: [0, 1, 2, 3, 4].map(i => document.getElementById('rt-p-bullet-' + i).value.trim()),
+  };
+  const status = document.getElementById('rt-save-status');
+  const btn = document.getElementById('rt-save-btn');
+  btn.disabled = true;
+  status.style.color = 'var(--muted)';
+  status.textContent = '⏳ Writing .docx and converting to .pdf…';
+
+  fetch('/api/resume-tailor/finalize', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ fields }),
+  }).then(r => r.json()).then(result => {
+    btn.disabled = false;
+    if (result.error) {
+      status.textContent = '✗ ' + result.error;
+      status.style.color = '#f87171';
+      return;
+    }
+    status.textContent = `✓ Saved: ${result.docx_path}${result.pdf_path ? ' (+ PDF)' : ' (PDF conversion failed, docx only)'}`;
+    status.style.color = '#4ade80';
+    rtLoadEmployers();
+    loadResumeTailorHistory();
+  }).catch(() => {
+    btn.disabled = false;
+    status.textContent = '✗ Request failed.';
+    status.style.color = '#f87171';
+  });
+}
+
+function loadResumeTailorHistory() {
+  fetch('/api/resume-tailor/history').then(r => r.json()).then(rows => {
+    const tbody = document.getElementById('rt-history-tbody');
+    if (!rows.length) {
+      tbody.innerHTML = '<tr><td colspan="2" style="padding:20px;text-align:center;color:var(--text-muted)">No resumes generated yet</td></tr>';
+      return;
+    }
+    tbody.innerHTML = rows.map(r => `<tr style="border-top:1px solid var(--border)">
+      <td style="padding:9px 14px;font-weight:500">${escHtml(r.company)}</td>
+      <td style="padding:9px 14px;color:var(--text-muted)">${escHtml(r.client_name)}</td>
+    </tr>`).join('');
   });
 }
 

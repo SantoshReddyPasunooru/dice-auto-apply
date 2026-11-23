@@ -6,7 +6,7 @@ import pytest
 import sys, pathlib, base64
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent))
 
-from gmail_sender import extract_recruiter_emails, GmailSender
+from automation.gmail.sender import extract_recruiter_emails, GmailSender
 
 
 class TestExtractRecruiterEmails:

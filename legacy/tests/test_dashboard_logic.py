@@ -4,6 +4,7 @@ Tests for pure filter/sort/markup logic in dashboard.py.
 import pytest
 import sys, pathlib, csv, tempfile
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent))
+sys.path.insert(0, str(pathlib.Path(__file__).parent.parent.parent))
 
 import dashboard
 from dashboard import (

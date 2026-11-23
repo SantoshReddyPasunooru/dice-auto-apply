@@ -469,6 +469,23 @@ def api_run(feature):
     if feature == "linkedin_outreach":
         all_config = json.loads(LI_CONFIG_JSON.read_text()) if LI_CONFIG_JSON.exists() else {}
         config = all_config.setdefault(PROFILE_EMAIL, {})
+        # Same defaults as prompt_li_config()'s interactive setup — a profile run for
+        # the first time from the dashboard (never through the CLI --setup flow) must
+        # still end up with every key run_outreach() expects, or it KeyErrors mid-run.
+        # Leave search_keywords empty by default — run_outreach() auto-derives
+        # keywords from the sender's resume when none are configured, which is
+        # the preferred path now; only fall back to a hardcoded list if a run
+        # genuinely has no resume available either.
+        config.setdefault("search_keywords",    [])
+        config.setdefault("job_types",          ["OPT", "W2", "C2C"])
+        config.setdefault("target_roles",       ["Software Engineer", "Gen AI Engineer"])
+        config.setdefault("experience_levels",  ["any"])
+        config.setdefault("date_filter",        "past-week")
+        config.setdefault("max_posts",          60)
+        config.setdefault("max_emails",         25)
+        config.setdefault("delay_min",          6)
+        config.setdefault("delay_max",          14)
+        config.setdefault("resume_match_threshold", 0.4)
         if body.get("keywords"):
             config["search_keywords"] = body["keywords"].split()
         for key in ("job_types", "target_roles", "experience_levels", "locations"):
@@ -707,6 +724,51 @@ def api_company_groups():
                            "available": [company for company in companies if company in available],
                            "auto_apply": [company for company in companies if company in supported]}
                     for name, companies in groups.items()})
+
+
+@app.route("/api/resume-tailor/employers")
+def api_resume_tailor_employers():
+    import resume_tailor
+    return jsonify(resume_tailor.known_employer_names())
+
+
+@app.route("/api/resume-tailor/preview", methods=["POST"])
+def api_resume_tailor_preview():
+    import resume_tailor
+    body = request.get_json(force=True) or {}
+    company = (body.get("company") or "").strip()
+    jd_text = (body.get("jd_text") or "").strip()
+    if not company or not jd_text:
+        return jsonify({"error": "company and jd_text are required"}), 400
+    fields = resume_tailor.preview(
+        target_company=company,
+        jd_text=jd_text,
+        job_title_hint=(body.get("job_title") or "").strip(),
+        client_name_override=(body.get("client_name") or "").strip() or None,
+    )
+    return jsonify(fields)
+
+
+@app.route("/api/resume-tailor/finalize", methods=["POST"])
+def api_resume_tailor_finalize():
+    import resume_tailor
+    body = request.get_json(force=True) or {}
+    fields = body.get("fields") or {}
+    if not fields.get("target_company"):
+        return jsonify({"error": "fields.target_company is required"}), 400
+    try:
+        result = resume_tailor.finalize(fields, output_subfolder=(body.get("output_subfolder") or "").strip() or None)
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+    return jsonify(result)
+
+
+@app.route("/api/resume-tailor/history")
+def api_resume_tailor_history():
+    import resume_tailor
+    history = resume_tailor.load_history()
+    rows = [{"company": k, "client_name": v} for k, v in sorted(history.items())]
+    return jsonify(rows)
 
 
 @app.route("/api/resumes")

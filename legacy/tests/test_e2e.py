@@ -30,6 +30,7 @@ from pathlib import Path
 from unittest.mock import patch, MagicMock, call
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent))
+sys.path.insert(0, str(pathlib.Path(__file__).parent.parent.parent))
 
 import dashboard
 from dashboard import (

@@ -5,7 +5,7 @@ import pytest
 import sys, pathlib, tempfile
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent))
 
-from recruiter_db import _clean_name, _company_from_email, RecruiterDB
+from automation.shared.recruiter_db import _clean_name, _company_from_email, RecruiterDB
 
 
 class TestCleanName:

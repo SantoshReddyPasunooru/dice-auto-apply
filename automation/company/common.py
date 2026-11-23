@@ -6,15 +6,15 @@ Applies to all matching jobs at a company's careers page.
 Phase 1 ATS support: Greenhouse · Lever · Ashby · Workday
 
 Usage:
-  python company_apply.py                            — interactive
-  python company_apply.py --company "Anthropic"      — apply at Anthropic
-  python company_apply.py --company "Anthropic" \\
+  python -m automation.company                            — interactive
+  python -m automation.company --company "Anthropic"      — apply at Anthropic
+  python -m automation.company --company "Anthropic" \\
          --profile santoshpasunoorureddy@gmail.com
-  python company_apply.py --keywords "python,ai,ml"  — keyword filter
-  python company_apply.py --dry-run                  — list jobs without applying
-  python company_apply.py --list                     — list all companies in DB
-  python company_apply.py --add                      — add a company to the DB
-  python company_apply.py --setup                    — add phone/LinkedIn to profile
+  python -m automation.company --keywords "python,ai,ml"  — keyword filter
+  python -m automation.company --dry-run                  — list jobs without applying
+  python -m automation.company --list                     — list all companies in DB
+  python -m automation.company --add                      — add a company to the DB
+  python -m automation.company --setup                    — add phone/LinkedIn to profile
 """
 
 import argparse
@@ -27,23 +27,19 @@ import time
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from automation.shared.paths import CONFIG_DIR, DATA_DIR
 from typing import Optional
 from urllib.parse import urlparse
 
 from dotenv import load_dotenv
-from job_eligibility import early_career_rejection_reason
+from automation.shared.job_eligibility import early_career_rejection_reason
 from playwright.async_api import async_playwright, Page, Frame, BrowserContext
 try:
-    import gmail_sender as _gmail_sender
+    from automation.gmail import sender as _gmail_sender
 except ImportError:
     _gmail_sender = None
 
-try:
-    from apply_logger import log as _log
-except ImportError:
-    import sys as _sys
-    _sys.path.insert(0, str(Path(__file__).parent.parent))
-    from apply_logger import log as _log
+from automation.shared.apply_logger import log as _log
 
 load_dotenv()
 
@@ -53,13 +49,12 @@ _watcher_stops: dict[str, asyncio.Event] = {}
 
 # ── Paths ──────────────────────────────────────────────────────────────────────
 
-_HERE            = Path(__file__).parent.parent  # dice_auto_apply/ root
-COMPANY_DB_PATH       = _HERE / "company_careers_db.json"
-APPLIED_LOG_PATH      = _HERE / "external_applied_jobs.csv"
-PROFILES_JSON         = _HERE / "profiles.json"
-RESUMES_JSON          = _HERE / "resumes.json"
-CUSTOM_ANSWERS_PATH   = _HERE / "custom_answers.json"
-SAVED_FILTERS_PATH    = _HERE / "saved_filters.json"
+COMPANY_DB_PATH       = CONFIG_DIR / "company_careers_db.json"
+APPLIED_LOG_PATH      = DATA_DIR / "external_applied_jobs.csv"
+PROFILES_JSON         = DATA_DIR / "profiles.json"
+RESUMES_JSON          = DATA_DIR / "resumes.json"
+CUSTOM_ANSWERS_PATH   = CONFIG_DIR / "custom_answers.json"
+SAVED_FILTERS_PATH    = CONFIG_DIR / "saved_filters.json"
 
 APPLIED_LOG_FIELDS = [
     "timestamp", "profile_email", "company", "ats",

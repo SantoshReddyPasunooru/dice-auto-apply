@@ -17,17 +17,7 @@ from .common import (
 )
 from .greenhouse import _upload_resume
 
-try:
-    from apply_logger import log as _log
-except ImportError:
-    import sys as _sys
-    _sys.path.insert(0, str(Path(__file__).parent.parent))
-    try:
-        from apply_logger import log as _log
-    except ImportError:
-        class _NullLog:
-            def __getattr__(self, _): return lambda *a, **k: None
-        _log = _NullLog()
+from automation.shared.apply_logger import log as _log
 
 # ── Lever form filler ───────────────────────────────────────────────────────────
 

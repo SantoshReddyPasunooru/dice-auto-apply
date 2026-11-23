@@ -5,6 +5,7 @@ and data exposure — both as a producer and consumer of data.
 """
 import csv, json, sys, pathlib, subprocess
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent))
+sys.path.insert(0, str(pathlib.Path(__file__).parent.parent.parent))
 
 import dashboard
 from dashboard import (

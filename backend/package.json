@@ -5,6 +5,7 @@
   "main": "index.js",
   "scripts": {
     "test": "node --test",
+    "test:phase6": "node --test test/adk-agent-execution.test.js test/phase6-readiness.test.js",
     "start": "node src/server.js",
     "dev": "node --watch src/server.js"
   },

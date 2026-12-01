@@ -7,6 +7,7 @@ import { Card } from '../components/ui/Card';
 import { PageHeader } from '../components/ui/PageHeader';
 import { Section } from '../components/ui/Section';
 import { StageOneMonitor } from '../components/StageOneMonitor';
+import { AgentRunPanel } from '../components/AgentRunPanel';
 import { atsFromUrl, atsLabel } from '../lib/atsDetect';
 import { derivedCompany, jobLabel } from '../lib/jobLinks';
 import { useProfile } from '../context/ProfileContext';
@@ -674,6 +675,7 @@ export function DashboardPage() {
 
       {activeEmail ? (
         <>
+          <AgentRunPanel profileEmail={activeEmail} isAdmin={isAdmin} />
           <Card title={`Currently applying (${activeForTab.length})`}>
             {groupedActive.length ? groupedActive.map((group) => (
               <details key={group.key} className="disclosure" open style={{ marginBottom: 12, fontSize: 'inherit' }}>

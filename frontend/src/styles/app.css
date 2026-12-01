@@ -147,6 +147,24 @@ th { color: var(--muted); font-size: 12px; }
 .feed-line { margin: 0 0 6px; font-size: 12px; }
 .error-banner { background: rgba(239, 68, 68, .12); color: #fecaca; padding: 10px 12px; border-radius: 8px; }
 .success-banner { background: rgba(34, 197, 94, .12); color: #bbf7d0; padding: 10px 12px; border-radius: 8px; }
+.agent-panel-intro { margin: -4px 0 14px; line-height: 1.5; }
+.agent-run-form { padding: 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); }
+.agent-panel-message { margin-top: 12px; }
+.agent-panel-layout { display: grid; grid-template-columns: minmax(190px, .8fr) minmax(280px, 1.2fr); gap: 16px; margin-top: 16px; }
+.agent-subheading { margin: 0 0 8px; font-size: 13px; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; }
+.agent-run-list-item { display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%; border: 1px solid var(--border); border-radius: 7px; padding: 9px 10px; margin-bottom: 7px; background: var(--bg); color: var(--text); text-align: left; cursor: pointer; }
+.agent-run-list-item:hover, .agent-run-list-item.is-selected { border-color: var(--accent); background: rgba(108, 99, 255, .1); }
+.agent-run-list-item > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agent-timeline { list-style: none; padding: 0 0 0 4px; margin: 12px 0; border-left: 1px solid var(--border); }
+.agent-timeline li { display: flex; gap: 9px; align-items: flex-start; margin: 0 0 11px -5px; }
+.agent-timeline-dot { width: 9px; height: 9px; flex: 0 0 9px; margin-top: 4px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 3px var(--card); }
+.agent-timeline li div { display: flex; flex-direction: column; gap: 2px; font-size: 12px; }
+.agent-run-actions { display: flex; flex-wrap: wrap; gap: 7px; }
+.agent-tools-disclosure { margin-top: 16px; border-top: 1px solid var(--border); padding-top: 12px; }
+.agent-tools-disclosure summary { cursor: pointer; color: var(--muted); }
+.agent-tool-list { margin-top: 10px; }
+.agent-tool-list small { display: block; margin-top: 2px; }
+@media (max-width: 760px) { .agent-panel-layout { grid-template-columns: 1fr; } }
 .gmail-actions { margin-top: 12px; }
 .gmail-auth-link { margin: 12px 0 0; }
 .gmail-connect-step { margin: 18px 0; padding: 18px; border: 2px solid var(--accent); border-radius: 10px; background: rgba(108, 99, 255, .12); }

@@ -27,6 +27,7 @@ import * as recruiterController from '../controllers/recruiterController.js';
 import * as reportController from '../controllers/reportController.js';
 import * as resumeController from '../controllers/resumeController.js';
 import * as runController from '../controllers/runController.js';
+import * as adkAgentController from '../controllers/adkAgentController.js';
 import * as setupController from '../controllers/setupController.js';
 import * as chromeProfileService from '../services/chromeProfileService.js';
 import * as profileService from '../services/profileService.js';
@@ -219,6 +220,18 @@ api.delete('/customers/:id/credentials/:credId', (req, res, next) => {
 });
 
 api.get('/status', runController.status);
+api.get('/agent-runs', adkAgentController.list);
+api.post('/agent-runs', adkAgentController.create);
+api.get('/agent-runs/:id', adkAgentController.get);
+api.post('/agent-runs/:id/approval-request', adkAgentController.approvalRequest);
+api.post('/agent-runs/:id/approve', adkAgentController.approve);
+api.post('/agent-runs/:id/verify', adkAgentController.verify);
+api.post('/agent-runs/:id/complete', adkAgentController.complete);
+api.post('/agent-runs/:id/pause', adkAgentController.pause);
+api.post('/agent-runs/:id/resume', adkAgentController.resume);
+api.post('/agent-runs/:id/cancel', adkAgentController.cancel);
+api.get('/agent-tools', adkAgentController.tools);
+api.post('/agent-tools/:name', adkAgentController.tool);
 api.get('/activity', runController.activity);
 api.get('/errors', runController.errors);
 api.get('/logs/:feature', runController.logs);

@@ -4,6 +4,8 @@ This directory is the map for the Phase 7 restructure. The application is
 split by responsibility, while compatibility facades keep existing imports,
 routes, data paths, and provider workflows working during migration.
 
+Start with [the study guide](study-guide.md).
+
 ## Boundaries
 
 - `adk/job_auto_apply/agents/` owns orchestration and specialist agent prompts.

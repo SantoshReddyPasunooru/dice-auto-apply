@@ -6,7 +6,7 @@ import {scheduleApplicationWorker} from './applicationWorkerQueue.js';
 import {pageIssues} from './applicationPageIssues.js';
 import {setPendingQuestions} from './workflowQuestions.js';
 import { registerApplicationWorker, terminateInterruptedWorkers } from './applicationWorkerRegistry.js';
-import { monitorStatus } from './stageOneMonitor.js';
+import { monitorStatus, WORKDAY_SECURITY_PAUSE } from './stageOneMonitor.js';
 import { recordRunStep } from './applicationRunContext.js';
 import { requireCompleteProfile, strictProfileReadiness } from './strictProfileReadiness.js';
 import { monitorRecoveryDecision } from './monitorRecoveryPolicy.js';
@@ -19,6 +19,7 @@ import { profileFlags } from './chromeProfileService.js';
 import { getApplicationPassword, applicationPasswordRevision } from './applicationPasswordService.js';
 import { getJobLink } from '../models/jobLinkModel.js';
 import * as runs from '../models/applyRunModel.js';
+import { liveReusableRunForEmail, isCustomerBrowserOpen } from './browserSessionLiveness.js';
 export const stageWorkers = new Map();
 export const stageMonitorWorkers = new Map();
 export function ensureStageMonitor(id) {
@@ -31,9 +32,23 @@ export function ensureStageMonitor(id) {
   child.once('error', () => stageMonitorWorkers.delete(id));
   child.on('message', ({ observation }) => {
     try {
-      const run = runs.getRunById(id);
+      let run = runs.getRunById(id);
       if (!run || run.status === 'stopped') return;
       if(observation.step==='job_unavailable') {runs.updateRun(id,{status:'needs_input',error:'The selected job page does not exist or is no longer available. Select another job. Saved customer data and employer account are preserved.'});return;}
+      if (observation.step === 'security_check') {
+        if (!stageWorkers.has(id) && ['awaiting_auth', 'needs_input'].includes(run.status) && run.error !== WORKDAY_SECURITY_PAUSE) {
+          runs.updateRun(id, { status: 'needs_input', error: WORKDAY_SECURITY_PAUSE });
+        }
+        return;
+      }
+      if (run.status === 'needs_input' && run.error === WORKDAY_SECURITY_PAUSE) {
+        const capture = monitorStatus(id);
+        const hasRoute = capture?.actions?.some(action => ['apply_manually','open_application','email','google'].includes(action));
+        if (!capture?.capture_ok || (observation.step !== 'application' && !hasRoute) ||
+            runs.hasBusyRunForEmail(run.email, { exceptId: id })) return;
+        runs.updateRun(id, { status: 'awaiting_auth', error: 'Workday has reopened the employer page. Checking how to continue.' });
+        run = runs.getRunById(id);
+      }
       if (observation.step === 'application' && !stageWorkers.has(id) && run.status !== 'continuing') {
         if(run.status==='needs_input' && pageIssues(id).changed){
           const key=getDb().prepare('SELECT page_key FROM application_page_observations WHERE run_id=?').get(id)?.page_key||'';
@@ -47,12 +62,12 @@ export function ensureStageMonitor(id) {
       }
       if (!stageWorkers.has(id) && run.status === 'awaiting_auth') {
         const capture=monitorStatus(id);
-        const action=['open_application','apply_manually','email','google'].find(candidate=>capture?.actions?.includes(candidate));
+        const action=['apply_manually','open_application','email','google'].find(candidate=>capture?.actions?.includes(candidate));
         if(action && capture.capture_ok) {
           getDb().exec('CREATE TABLE IF NOT EXISTS automatic_handoffs(run_id INTEGER,action TEXT,PRIMARY KEY(run_id,action))');
           if(getDb().prepare('INSERT OR IGNORE INTO automatic_handoffs(run_id,action) VALUES (?,?)').run(id,action).changes) {
             recordRunStep(id,'account_handoff',`Detected ${action}; taking the supported account/application-entry route automatically.`);
-            import('./stageOneActions.js').then(module=>module.approveStageOneAction({role:'admin'},id,action,capture.captured_at,true)).catch(error=>{if(error.status===409 || error.code==='BROWSER_BUSY'){getDb().prepare('DELETE FROM automatic_handoffs WHERE run_id=? AND action=?').run(id,action);return;}if(runs.getRunById(id)?.status!=='stopped')runs.updateRun(id,{status:'needs_input',error:error.message});});
+            import('./stageOneActions.js').then(module=>module.approveStageOneAction({role:'admin'},id,action,capture.captured_at,true,capture.capture_page_key)).catch(error=>{if(error.status===409 || error.code==='BROWSER_BUSY'){getDb().prepare('DELETE FROM automatic_handoffs WHERE run_id=? AND action=?').run(id,action);return;}if(runs.getRunById(id)?.status!=='stopped')runs.updateRun(id,{status:'needs_input',error:error.message});});
           }
         }
       }
@@ -66,7 +81,7 @@ export function ensureStageMonitor(id) {
   child.send({ id });
 }
 function reject(message, status = 400) { throw Object.assign(new Error(message), { status }); }
-export function startStageOne(user, { email, url, id, confirmed = false, refreshSignin = false, verifyFirst = false, signupRecovery = false } = {}) {
+export function startStageOne(user, { email, url, id, confirmed = false, refreshSignin = false, verifyFirst = false, signupRecovery = false } = {}, { queuedRunId } = {}) {
   if (user?.role !== 'admin') reject('Only an admin can start employer sign-in.', 403);
   const old = id ? runs.getRunById(Number(id)) : null;
   if (id && (!old || !old.batch_session || !isWorkdayJob(old.job_url))) reject('Stage 1 run not found.');
@@ -77,14 +92,40 @@ export function startStageOne(user, { email, url, id, confirmed = false, refresh
   if (old && !['awaiting_auth', 'error'].includes(old.status)) reject('This run is not waiting for sign-in help.');
   const job = getJobLink(old?.job_url || url);
   if (!job) reject('Select a saved job first.');
+  const queued = queuedRunId == null ? null : runs.getRunById(queuedRunId);
+  if (queuedRunId != null && (old || queued?.status !== 'queued' || queued.email !== person.email || queued.job_url !== job.url)) {
+    reject('This Workday queue entry changed before it could start.', 409);
+  }
   if (!old) {
     profileFlags(person.chrome_profile, person.email);
     if (!getApplicationPassword(person.email) && !getApplicationPassword(person.email, new URL(job.url).hostname) && !getCredential(person.id, new URL(job.url).hostname)?.password) reject('Save the customer’s application password in Profiles first.');
     if (runs.hasBusyRunForEmail(person.email)) reject('This customer already has a task. Open or stop that task before starting another.');
   }
-  const existingSession = !old && runs.reusableRunForEmail(person.email)?.batch_session;
-  const run = old || runs.insertRun({ job_url: job.url, job_title: job.title, company: job.company, email: person.email, name: person.name, batch_session: existingSession || `stage1-${Date.now()}-${person.id}` });
-  runs.updateRun(run.id, { status: 'opening', error: null });
+  // Confirmed live: reusableRunForEmail only checks the DB status of the row it's reusing,
+  // never whether that row's own batch_session still has a live playwright-cli daemon
+  // behind it -- once that window closed (same class of bug already fixed for the legacy
+  // Company Apply flow in applyRunService.js, see liveReusableRunForEmail's own comment),
+  // every later Workday job for this customer kept trying to open a new tab in a window
+  // that no longer existed, failing every single one with "Could not open a new
+  // application tab." in a row. Ask the OS for the real answer here too.
+  const existingSession = !old && liveReusableRunForEmail(person.email)?.batch_session;
+  // Confirmed live: hasBusyRunForEmail above doesn't count 'error'/'needs_input' as busy
+  // (by design -- those are terminal-ish, waiting-on-a-human states), but the Chrome
+  // window a job in one of those states opened is deliberately left open for review. A
+  // batch of several Workday jobs for the same customer, each correctly started only
+  // after the previous one's own start call returned, still collided: by the time job N
+  // started, job N-1 was no longer "busy" while its window was still genuinely open, so
+  // job N tried to open its OWN fresh window on the same profile and failed with
+  // "already open," one after another down the whole batch. Only matters when there's no
+  // live session to reuse above -- reusing one means deliberately opening a tab in that
+  // same already-open window, which is correct, not a conflict.
+  if (!old && !existingSession && isCustomerBrowserOpen(person.email)) {
+    throw Object.assign(new Error('This customer Chrome session is already open. Close that customer automation window before retrying.'), { status: 409, code: 'CUSTOMER_CHROME_BUSY' });
+  }
+  const batchSession = old?.batch_session || existingSession || `stage1-${Date.now()}-${person.id}`;
+  const entry = old || queued || runs.insertRun({ job_url: job.url, job_title: job.title, company: job.company, email: person.email, name: person.name, batch_session: batchSession });
+  runs.updateRun(entry.id, { status: 'opening', error: null, batch_session: batchSession });
+  const run = runs.getRunById(entry.id);
   scheduleApplicationWorker(run.id,()=>{
   const child = fork(new URL('./stageOneWorker.js', import.meta.url), [], { execArgv: [], detached: true, stdio: ['ignore','inherit','inherit','ipc'], env: { ...process.env, APPLY_RUN_WORKER: '1' } });
   stageWorkers.set(run.id, child);

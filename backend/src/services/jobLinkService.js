@@ -59,7 +59,8 @@ export function saveJobLink(user, body = {}) {
   }
   const title = String(body.title || '').trim();
   const company = String(body.company || '').trim() || guessCompany(url);
-  const { inserted, row } = jobLinkModel.insertJobLink({ url, title, company });
+  const postedDate = String(body.postedDate || '').trim().slice(0, 100);
+  const { inserted, row } = jobLinkModel.insertJobLink({ url, title, company, postedDate });
   // The job search provider (Apify) already hands back the full description with every
   // result -- capture it now, while it's free, instead of relying on a live page-scrape
   // later that fails outright for several ATS platforms (confirmed live: Paycor, Taleo,
@@ -91,7 +92,8 @@ export function saveJobLinks(user, body = {}) {
     seen.add(url);
     const title = String(entry?.title || '').trim();
     const company = String(entry?.company || '').trim() || guessCompany(url);
-    jobs.push({ url, title, company });
+    const postedDate = String(entry?.postedDate || '').trim().slice(0, 100);
+    jobs.push({ url, title, company, postedDate });
     if (String(entry?.description || '').trim()) descriptions.push({ url, title, description: entry.description });
   }
   const { inserted } = jobs.length ? jobLinkModel.insertJobLinks(jobs) : { inserted: 0 };

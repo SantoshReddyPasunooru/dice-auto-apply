@@ -1,6 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { employerSigninLoop } from '../src/services/employerSigninLoop.js';
+test('Workday security interstitial pauses before looking for sign-in controls', async () => {
+  const page = { locator: () => ({ innerText: async () => 'Security Check\n\nSupport ID: test' }) };
+  const result = await employerSigninLoop(page, { email: 'a@example.com', singleStep: true });
+  assert.equal(result.state, 'awaiting_auth');
+  assert.match(result.message, /Workday security check/);
+});
 test('rejected credentials pause immediately without clicking or retrying', async () => {
   const result = await employerSigninLoop({ locator: () => ({ innerText: async () => 'You may have entered the wrong email address or password or your account might be locked.' }) }, { email: 'a@example.com', password: 'secret' });
   assert.equal(result.state, 'awaiting_auth');

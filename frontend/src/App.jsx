@@ -18,6 +18,7 @@ import { LinkedInApplyPage } from './pages/LinkedInApplyPage';
 import { LinkedInOutreachPage } from './pages/LinkedInOutreachPage';
 import { ProfilePage } from './pages/ProfilePage';
 import { CustomerDetail, CustomerDirectory } from './pages/ProfilesPage';
+import { ReportsPage } from './pages/ReportsPage';
 import { ResumeTailorPage } from './pages/ResumeTailorPage';
 import { RegisterPage } from './pages/RegisterPage';
 import { useProfile } from './context/ProfileContext';
@@ -43,6 +44,7 @@ export default function App() {
         <Route path="companies/workflow" element={<CompanyWorkflowPage />} />
         <Route path="companies" element={<CompanyApplyPage />} />
         <Route path="companies/customers" element={<CompanyApplyCustomersPage />} />
+        <Route path="reports" element={<ReportsPage />} />
         <Route path="linkedin" element={<FeaturePlaceholderPage featureKey="linkedin" />} />
         <Route path="linkedin-apply" element={<FeaturePlaceholderPage featureKey="linkedin-apply" />} />
         <Route path="handshake" element={<FeaturePlaceholderPage featureKey="handshake" />} />

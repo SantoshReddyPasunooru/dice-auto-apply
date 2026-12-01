@@ -55,6 +55,16 @@ export function deleteRun(id) {
   getDb().prepare('DELETE FROM apply_runs WHERE id = ?').run(id);
 }
 
+// "Clear all" on the Dashboard -- hides every run for this customer from the Dashboard's
+// own lists (see dashboardRuns' use of this flag) without touching the row itself, so
+// Reports' daily submission counts and all background automation (queue promotion,
+// pause/resume, screenshot capture) keep seeing every run exactly as before.
+export function hideAllRunsForEmail(email) {
+  return getDb().prepare(
+    "UPDATE apply_runs SET dashboard_hidden = 1 WHERE email = ? AND dashboard_hidden = 0",
+  ).run(email).changes;
+}
+
 export function getRunById(id) {
   return getDb().prepare('SELECT * FROM apply_runs WHERE id = ?').get(id) || null;
 }
@@ -106,20 +116,28 @@ export function listRunsByStatus(status) {
 
 // Continuations take priority over fresh jobs, but wait for the active driver.
 // 'error' and 'needs_input' are paused-for-recovery, not actively driving the browser;
-// 'paused' is the same idea but admin-initiated (see pauseRun). None of the three should
-// block this customer's other runs from starting, resuming, or being promoted out of
-// 'continuing' -- pausing one run is exactly how the queue is meant to move on to the next.
+// 'needs_signup' is the same idea for a Workday run stuck on employer account creation --
+// Dashboard already groups it under "Input needed" right alongside 'needs_input' (same
+// PAUSABLE_STATUSES/RESUMABLE_STATUSES treatment elsewhere), but this check disagreed and
+// counted it as busy. Confirmed live: a single Workday run left at 'needs_signup' froze
+// this customer's ENTIRE queue -- Workday and non-Workday jobs alike, since every call
+// site here gates promotion the same way -- forever, since nothing about a human eventually
+// reviewing that job ever changes this check's answer; 'paused' is the same idea but
+// admin-initiated (see pauseRun). None of the four should block this customer's other runs
+// from starting, resuming, or being promoted out of 'continuing' -- pausing one run is
+// exactly how the queue is meant to move on to the next.
 export function hasBusyRunForEmail(email, { resuming = false, exceptId = null } = {}) {
   return Boolean(getDb().prepare(
     `SELECT 1 FROM apply_runs WHERE email = ? AND id IS NOT ?
-       AND status NOT IN ('queued', 'stopped', 'waiting', 'needs_input', 'error', 'paused', 'submitted')
+       AND status NOT IN ('queued', 'stopped', 'waiting', 'needs_input', 'needs_signup', 'error', 'paused', 'submitted')
        AND (? = 0 OR status != 'continuing') LIMIT 1`,
   ).get(email, exceptId, Number(resuming)));
 }
 
 export function reusableRunForEmail(email) {
   return getDb().prepare(
-    `SELECT * FROM apply_runs WHERE email = ? AND status IN ('waiting', 'needs_input', 'paused')
+    `SELECT * FROM apply_runs WHERE email = ? AND
+       (status IN ('waiting', 'needs_input', 'needs_signup', 'paused') OR (status = 'error' AND batch_session LIKE 'stage1-%'))
        AND batch_session IS NOT NULL AND tab_index IS NOT NULL ORDER BY id DESC LIMIT 1`,
   ).get(email) || null;
 }
@@ -128,4 +146,26 @@ export function hasOtherOpenRunInSession(run) {
   return Boolean(getDb().prepare(
     "SELECT 1 FROM apply_runs WHERE batch_session = ? AND id != ? AND status != 'stopped' LIMIT 1",
   ).get(run.batch_session, run.id));
+}
+
+// Daily report: every job actually submitted for this customer on one calendar day.
+// job_links is a LEFT JOIN -- a job applied to straight from a pasted link (never saved
+// to the catalog) still has every other column, just no posted_date. updated_at is the
+// only timestamp apply_runs has for "when this happened"; for a 'submitted' row nothing
+// touches it again afterward, so it reliably marks the submission moment.
+export function listSubmittedRunsForDate(email, date) {
+  return getDb().prepare(`
+    SELECT ar.id, ar.job_title, ar.company, ar.job_url, ar.updated_at,
+           jl.posted_date AS posted_date,
+           asp.screenshot_path AS screenshot_path
+    FROM apply_runs ar
+    LEFT JOIN job_links jl ON jl.url = ar.job_url
+    LEFT JOIN application_submission_proofs asp ON asp.run_id = ar.id
+    WHERE ar.email = ? AND ar.status = 'submitted' AND date(ar.updated_at) = ?
+    ORDER BY ar.updated_at ASC
+  `).all(email, date);
+}
+
+export function getProofScreenshotPath(runId) {
+  return getDb().prepare('SELECT screenshot_path FROM application_submission_proofs WHERE run_id = ?').get(runId)?.screenshot_path || null;
 }

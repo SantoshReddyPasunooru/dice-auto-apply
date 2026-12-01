@@ -52,7 +52,7 @@ process.once('message', async ({ run, person, resume, reuseSession, confirmed, r
       const check = runCli([`-s=${session}`, 'run-code', `async page => {
         if (await page.locator('input[type="password"]:visible').count()) return { ready: false };
         const body = (await page.locator('body').innerText()).toLowerCase();
-        return { ready: !/verify your email|check your email|verification code|access denied|captcha/.test(body) };
+        return { ready: !/verify your email|check your email(?! for updates)|verification code|access denied|captcha/.test(body) };
       }`]);
       let verified;
       try { verified = JSON.parse(check.stdout.match(/### Result\s*\n([\s\S]*?)(?=\n###|$)/)?.[1]); } catch { /* fail closed */ }
@@ -135,6 +135,10 @@ process.once('message', async ({ run, person, resume, reuseSession, confirmed, r
         try { final = JSON.parse(returned.stdout.match(/### Result\s*\n([\s\S]*?)(?=\n###|$)/)?.[1]); } catch { /* fail closed */ }
         if (!final?.ready) throw new Error(final?.reason || 'Could not confirm the selected job after sign-in.');
         result.message = 'Stage 1 complete — signed in as the customer at the selected job. No application fields filled.';
+      }
+      if (/^Another account agreement needs review/.test(result.message)) {
+        runs.updateRun(run.id, { status: 'needs_input', error: result.message });
+        return;
       }
       runs.updateRun(run.id, { status: result.state === 'waiting' ? 'awaiting_auth' : result.state, error: result.state === 'waiting' ? 'Customer signed in. Continuing to Apply Manually and application filling.' : result.message });
       if (/Opened Google sign-in/.test(result.message)) {

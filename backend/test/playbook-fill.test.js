@@ -81,9 +81,57 @@ test('probeSubmit blocks form submit, clicks Submit, and returns remaining requi
   });
   const block = calls.findIndex((args) => args.some((arg) => arg.includes('addEventListener')));
   const click = calls.findIndex((args) => args.includes('click') && args.includes('e388'));
-  const unblock = calls.findIndex((args) => args.at(-1) === '() => window.companyApplySubmitProbe?.abort()');
+  const unblock = calls.findIndex((args) =>
+    args.some((arg) => arg.includes('companyApplySubmitProbe?.abort()') && arg.includes('page.unroute')));
   assert.ok(block >= 0 && block < click && click < unblock);
   assert.ok(result.remaining.some((row) => row.label === 'Gender'));
+});
+
+// Confirmed live (Hearst/Greenhouse): a real application got submitted for real through
+// this exact probe click. preventDefault() on the DOM 'submit' event -- the ONLY guard
+// before this fix -- does nothing when a job board's Submit button fires a fetch()/XHR
+// call directly from its own onClick handler, with no native form submission for that
+// listener to ever catch. The fix blocks every non-GET network request for the life of
+// the click instead, which is the one thing every submission mechanism actually shares.
+test('probeSubmit also blocks the real network request around the click, not just the DOM submit event', () => {
+  const calls = [];
+  probeSubmit({
+    session: 'chime-1',
+    run: (args) => {
+      calls.push(args);
+      if (args.includes('snapshot')) return { stdout: `${SNAPSHOT}\n- button "Submit application" [ref=e388]` };
+      return { stdout: 'ok' };
+    },
+  });
+  const routeOn = calls.findIndex((args) => args.some((arg) => arg.includes('page.route') && arg.includes("route.abort('failed')")));
+  const click = calls.findIndex((args) => args.includes('click') && args.includes('e388'));
+  const routeOff = calls.findIndex((args) => args.some((arg) => arg.includes('page.unroute')) && calls.indexOf(args) > routeOn);
+  assert.ok(routeOn >= 0, 'a network-level route guard must be installed before the click');
+  assert.ok(routeOn < click, 'the route guard must be installed before the click, not after');
+  assert.ok(routeOff > click, 'the route guard must stay installed through the click and only be removed afterward');
+});
+
+// Confirmed live (multiple Lever postings, after a captcha solve): splitting the abort
+// and the unroute into two separate CLI calls meant each one independently competed for
+// the per-session lock against the background screenshot poller. When the first call lost
+// that race and threw, the second -- the only thing that actually removes the network
+// block -- never ran, leaving it stuck on the page indefinitely and silently eating the
+// real Submit click once a human later solved the captcha. One call closes that race.
+test('probeSubmit cleans up the abort and the network unroute in a single call, not two', () => {
+  const calls = [];
+  probeSubmit({
+    session: 'chime-1',
+    run: (args) => {
+      calls.push(args);
+      if (args.includes('snapshot')) return { stdout: `${SNAPSHOT}\n- button "Submit application" [ref=e388]` };
+      return { stdout: 'ok' };
+    },
+  });
+  const click = calls.findIndex((args) => args.includes('click') && args.includes('e388'));
+  const cleanup = calls.filter((args, index) => index > click &&
+    args.some((arg) => arg.includes('companyApplySubmitProbe?.abort()') || arg.includes('page.unroute')));
+  assert.equal(cleanup.length, 1, 'the abort and the unroute must happen in one CLI call so neither can be skipped by the other losing a lock race');
+  assert.ok(cleanup[0].some((arg) => arg.includes('companyApplySubmitProbe?.abort()') && arg.includes('page.unroute')));
 });
 
 test('fillFromPlaybook fills matching snapshot refs and does not submit', () => {
@@ -181,6 +229,24 @@ test('findAttachButton matches "Attach Resume" and "Attach CV", not just bare "A
   assert.equal(findAttachButton('- button "Attach Resume" [ref=e1] [cursor=pointer]').name, 'Attach Resume');
   assert.equal(findAttachButton('- button "Attach CV" [ref=e1] [cursor=pointer]').name, 'Attach CV');
   assert.equal(findAttachButton('- link "Attached" [ref=e1] [cursor=pointer]'), null);
+});
+
+// Confirmed live (Jobgether, on Lever): the button's accessible name is the field's own
+// label plus the visible button text concatenated together, "Resume/CV ✱ ATTACH
+// RESUME/CV" -- not a clean "Attach Resume/CV" standing alone. Neither the old ASCII-only
+// "*" nor the old trailing-"$" anchor (requiring the asterisk to be the very end of the
+// whole name) matched this shape, so the resume silently never attached on this ATS.
+test('findAttachButton matches Lever\'s "Resume/CV ✱ ATTACH RESUME/CV" compound button name', () => {
+  const tree = [
+    '- text: Resume/CV',
+    '- generic [ref=e24]: ✱',
+    '- link [ref=e26] [cursor=pointer]:',
+    '  - generic [ref=e29]: ATTACH RESUME/CV',
+    '  - button "Resume/CV ✱ ATTACH RESUME/CV" [ref=e30]',
+  ].join('\n');
+  const attach = findAttachButton(tree);
+  assert.ok(attach, 'the real Resume/CV field button must be found, not silently return null');
+  assert.equal(attach.ref, 'e30');
 });
 
 // Confirmed live (Clera/Ashby, run 313): the real, required Resume field's own button is

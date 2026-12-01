@@ -63,7 +63,13 @@ function migrateSchema(db) {
   ensureColumn(db, 'apply_runs', 'leftover_fields', 'TEXT');
   ensureColumn(db, 'apply_runs', 'page_url', 'TEXT');
   ensureColumn(db, 'apply_runs', 'page_attempts', 'INTEGER NOT NULL DEFAULT 0');
+  // "Clear all" on the Dashboard sets this instead of deleting the row -- Reports still
+  // needs every submitted run for its daily counts, and background automation (queue
+  // promotion, pause/resume, screenshot capture) still needs every row regardless of
+  // status, so hiding is scoped to the Dashboard's own read path (dashboardRuns) only.
+  ensureColumn(db, 'apply_runs', 'dashboard_hidden', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'profiles', 'chrome_profile', 'TEXT');
+  ensureColumn(db, 'job_links', 'posted_date', 'TEXT');
   db.exec(`CREATE TABLE IF NOT EXISTS profile_embeddings (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     customer_id  INTEGER NOT NULL,

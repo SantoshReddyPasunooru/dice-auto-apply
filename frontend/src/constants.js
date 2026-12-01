@@ -18,6 +18,15 @@ export const FEATURES = [
     action: 'Open',
   },
   {
+    key: 'reports',
+    to: '/reports',
+    label: 'Reports',
+    status: 'ready',
+    badge: 'Ready',
+    blurb: 'A daily report of what got submitted for a customer, with proof screenshots.',
+    action: 'Open',
+  },
+  {
     key: 'dice',
     to: '/dice',
     label: 'Dice apply',

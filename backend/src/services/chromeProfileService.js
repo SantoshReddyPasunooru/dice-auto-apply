@@ -88,6 +88,29 @@ export function disableAutofillPreferences(flags) {
   fs.writeFileSync(file, JSON.stringify(prefs), { mode: 0o600 });
 }
 
+// Confirmed live: once a customer's dedicated profile has been through ANY unclean
+// shutdown -- a crash, an OS-level kill, or this app's own force-close falling back past
+// its graceful attempt -- Chrome writes exit_type: "Crashed" into Preferences and shows a
+// real "Restore pages? Chrome didn't shut down correctly" infobar on its very next launch.
+// That's not just cosmetic: a job opened moments later landed on a page the automation
+// read as neither a login wall nor a real application form ("Could not verify the
+// application form") and failed outright -- confirmed by a sibling job succeeding only
+// once that profile had fully settled past it. Rather than chase every way an unclean
+// shutdown can happen, this clears the flag unconditionally before every fresh launch of
+// a dedicated customer profile, so Chrome never has a reason to show that prompt in the
+// first place. Preferences is only safe to touch between sessions (see
+// disableAutofillPreferences above) -- this runs at exactly that moment, right before
+// openHeaded spawns the next one.
+export function clearCrashedExitState(flags) {
+  const file = path.join(flags.userDataDir, flags.profileDirectory, 'Preferences');
+  let prefs;
+  try { prefs = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return; } // first launch hasn't created it yet
+  if (!prefs.profile || (prefs.profile.exit_type === 'Normal' && prefs.profile.exited_cleanly !== false)) return;
+  prefs.profile.exit_type = 'Normal';
+  prefs.profile.exited_cleanly = true;
+  fs.writeFileSync(file, JSON.stringify(prefs), { mode: 0o600 });
+}
+
 export async function setupCustomerChrome(email, action) {
   const flags = customerSetupFlags(email);
   fs.mkdirSync(flags.userDataDir, { recursive: true, mode: 0o700 });

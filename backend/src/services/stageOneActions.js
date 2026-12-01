@@ -12,7 +12,6 @@ import {chooseApplicationDecision} from './applicationDecisionService.js';
 import {finishAgentDecision} from './applicationDecisionStore.js';
 import {customerApplicationContext} from './customerApplicationContext.js';
 import {matchEducationOption} from './educationOptionMatch.js';
-import {isReferralSource,selectReferralSource} from './referralSourceSelection.js';
 import {retrieveCustomerAnswer} from './customerAnswerRetrieval.js';
 import {makeDecisionCandidate,performApplicationDecision} from './applicationDecisionService.js';
 import {workflowAnswerReceipt,updateWorkflowAnswerReceipt} from './workflowAnswerReceipts.js';
@@ -53,12 +52,18 @@ async function executeApprovedAction(user, id, action, capturedAt, automatic=fal
   requireCompleteProfile(customer);
   const capture = monitorStatus(run.id);
   const age = Date.now() - new Date((capture?.captured_at || '').replace(' ', 'T') + 'Z').getTime();
-  if (!capture?.capture_ok || !capture.actions.includes(action) || !Number.isFinite(age) || age > 30000 || (capturedAt && capturedAt !== capture.captured_at)) throw Object.assign(new Error('The screenshot changed or is not fresh. Review the latest screenshot and choose an available action again.'), { status: 409 });
+  const captureChanged = automatic && expectedPageKey
+    ? capture?.capture_page_key !== expectedPageKey
+    : capturedAt && capturedAt !== capture?.captured_at;
+  if (!capture?.capture_ok || !capture.actions.includes(action) || !Number.isFinite(age) || age > 30000 || captureChanged) throw Object.assign(new Error('The screenshot changed or is not fresh. Review the latest screenshot and choose an available action again.'), { status: 409, code: 'AGENT_STALE' });
   const worker = stageWorkers.get(run.id);
   if (worker) throw Object.assign(new Error('The automatic browser controller is working. Stop the task before overriding it.'), { status: 409 });
   if(!agentPlanned && ['open_application','apply_manually','email','google'].includes(action)) {
     const execute=async code=>{if(getRunById(run.id)?.status==='stopped')throw new Error('Task stopped');const response=await timed('browser.command',()=>executeBrowserCommand(run.batch_session,code));return JSON.parse(response.stdout.match(/### Result\s*\n([\s\S]*?)(?=\n###|$)/)?.[1] || 'null');};
-    const choices=(automatic?['open_application','apply_manually','email','google'].filter(id=>capture.actions.includes(id)):[action]).map(id=>makeDecisionCandidate(id,id.replaceAll('_',' '),{source:automatic?'Unique currently offered employer route':'Explicit user-approved recovery route',expected:'The selected route opens on the correct employer or Google account page'}));
+    const routes = automatic && action !== 'apply_manually'
+      ? ['open_application','apply_manually','email','google'].filter(id=>capture.actions.includes(id))
+      : [action];
+    const choices=routes.map(id=>makeDecisionCandidate(id,id.replaceAll('_',' '),{source:automatic?'Unique currently offered employer route':'Explicit user-approved recovery route',expected:'The selected route opens on the correct employer or Google account page'}));
     const outcome=await performApplicationDecision({run,phase:'entry',execute,candidates:choices},
       (candidate,guardedExecute,decision)=>executeApprovedAction(user,id,candidate.action,monitorStatus(run.id).captured_at,automatic,decision.pageKey,true),
       async(result,candidate)=>{for(let attempt=0;attempt<12;attempt++) {
@@ -88,6 +93,7 @@ async function executeApprovedAction(user, id, action, capturedAt, automatic=fal
       return JSON.parse(section || 'null');
     };
     const pageKey=await execute(`async page=>JSON.stringify([new URL(page.url()).pathname,await page.getByRole('heading').allTextContents(),await page.locator('[aria-current="step"],[data-automation-id="progressBarActiveStep"]').allTextContents()])`);
+    if (expectedPageKey && pageKey !== expectedPageKey) throw Object.assign(new Error('The application page changed before filling.'), { status: 409, code: 'AGENT_STALE' });
     const resumeSection=await execute(`async page=>(await page.locator('body').innerText()).toLowerCase().includes('resume/cv') && !(await page.getByRole('button',{name:/^submit(?: application)?$/i}).filter({visible:true}).count())`);
     let resumeIssue;
     if(resumeSection) {
@@ -119,15 +125,6 @@ async function executeApprovedAction(user, id, action, capturedAt, automatic=fal
         continue;
       }
       if(field.type==='file')continue; // Resume upload is mandatory and verified separately above.
-      if(isReferralSource(field.label)){
-        if(!field.id){missing.push({label:field.label,reason:'Referral-source selector has no stable control ID',controlFailure:true});continue;}
-        const plan=await performApplicationDecision({run,phase:'field',execute,candidates:[makeDecisionCandidate('fill_field',field.label,{target:field.id,source:'User-authorized general referral-source fallback',expected:'One real leaf option is selected and independently verified'})]},
-          (candidate,guarded)=>guarded(`async page=>(${selectReferralSource.toString()})(page,${JSON.stringify(field)})`),
-          async value=>{if(!value)return {ok:false,reason:'No actual referral-source leaf was selected'};const checked=await execute(`async page=>(${verifyApplicationPage.toString()})(page,${JSON.stringify([{...field,value}])})`);return {ok:checked.verified.includes(field.label),reason:'Selected referral-source leaf independently checked'};});
-        if(plan.checked.ok)answers.push({...field,value:plan.result,source:'User-authorized referral-source fallback'});
-        else missing.push({label:field.label,reason:'Random referral-source selection needs control recovery; saved answers and LinkedIn search are disabled for this question',controlFailure:true});
-        continue;
-      }
       const key = fieldForLabel(field.label);
       const contactKeys = { 'phone number':'phone', 'phone':'phone', 'city':'city', 'address line 1':'address_line_1', 'address line 2':'address_line_2', 'postal code':'postal_code', 'zip code':'postal_code' };
       const contactValue = person[contactKeys[field.label.toLowerCase()]];
@@ -196,7 +193,7 @@ async function executeApprovedAction(user, id, action, capturedAt, automatic=fal
       }
     }
     try {
-      const proposed=await draftApplicationAnswers(run.id,person,missing.filter(item=>!item.controlFailure).map(item=>fields.find(field=>field.label===item.label)).filter(Boolean),saved);
+      const proposed=await draftApplicationAnswers(run,person,missing.filter(item=>!item.controlFailure).map(item=>fields.find(field=>field.label===item.label)).filter(Boolean),saved);
       for(let index=missing.length-1;index>=0;index--){const value=proposed[missing[index].label];if(value){answers.push({...fields.find(field=>field.label===missing[index].label),value,source:'AI draft grounded in the selected customer resume'});missing.splice(index,1);}}
     } catch { /* confirmed saved answers still fill when AI is unavailable */ }
     const result = {filled:[],unresolved:[],attempts:[]};
@@ -333,8 +330,9 @@ export async function approveStageOneAction(user, id, action, capturedAt, automa
   const release=acquireBrowser(`action-${run?.email || id}`);
   actionLocks.set(id, run?.email);
   try {
+    const automaticEntry = automatic && ['open_application','apply_manually','email','google'].includes(action);
     if (user?.role === 'admin' && run?.batch_session && isWorkdayJob(run.job_url) &&
-        !automatic && !['stopped', 'waiting'].includes(run.status) && hasOtherOpenRunInSession(run)) {
+        (!automatic || automaticEntry) && !['stopped', 'waiting'].includes(run.status) && hasOtherOpenRunInSession(run)) {
       const resumes = ['save_continue', 'next_page', 'fill_profile'].includes(action)
         || (action === 'recheck' && monitorStatus(run.id)?.step === 'application');
       if (!resumes) {

@@ -13,6 +13,7 @@ test('foreground form and error evidence override background job classification'
   assert.equal(reconcileMonitorStep('job', { credentialError: true, passwords: 1 }), 'error');
   assert.equal(reconcileMonitorStep('signin', { verification: true }), 'email_verification');
   assert.equal(reconcileMonitorStep('signed_in', {}), 'unknown');
+  assert.equal(reconcileMonitorStep('application', { entryActions: ['apply_manually'], navigationActions: ['next_page'] }), 'job');
 });
 test('model advice cannot introduce actions absent from browser controls', async () => {
   const { parseActionAdvice } = await import('../src/services/stageOneMonitor.js');

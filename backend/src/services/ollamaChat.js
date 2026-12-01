@@ -92,7 +92,13 @@ async function chatOpenRouter({ messages, apiKey, model, fetchImpl, maxTokens = 
       if(attempt<2 && wait<=30000){await sleep(wait);continue;}
       throw Object.assign(new Error('AI provider rate limit (429). Automatic retries exhausted or provider cooldown is long. Retry this task after '+new Date(Date.now()+wait).toISOString()+'. Employer credentials are unaffected.'),{status:429,code:'MODEL_RATE_LIMIT',retryAfterMs:wait});
     }
-    throw Object.assign(new Error(`OpenRouter chat failed: ${response.status}`),{status:response.status});
+    // Confirmed live: a bare status code here ("OpenRouter chat failed: 400") gave no way
+    // to tell a malformed request apart from a model-specific rejection without re-
+    // instrumenting this file from scratch every time -- OpenRouter's own error body
+    // names the actual reason (e.g. "model does not support image inputs", an invalid
+    // param). Safe to surface: it's the provider's own error text, never request content.
+    let detail='';try{detail=(await response.text()).slice(0,500);}catch{/* best effort */}
+    throw Object.assign(new Error(`OpenRouter chat failed: ${response.status}${detail?` -- ${detail}`:''}`),{status:response.status});
   }
   const data = await response.json();
   return {

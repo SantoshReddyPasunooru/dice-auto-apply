@@ -40,21 +40,24 @@ test('real browser: choices, required fields, repeated labels and independent ve
 });
 
 import { prepareApplication } from '../src/services/applicationController.js';
-test('real browser controller fills two pages and stops before final Submit',async()=>{
+test('five consecutive Workday form fixtures reach final review without submitting',async()=>{
   const browser=await chromium.launch({headless:true,...(process.env.AGENT_TEST_BROWSER?{executablePath:process.env.AGENT_TEST_BROWSER}:{})});
   try {
-    const page=await browser.newPage();
-    await page.setContent(`<main><h1>My Information</h1><label>City<input id="city" required></label><button id="next">Save and Continue</button></main><script>
-      window.submitted=false;let step=0;
-      document.addEventListener('click',e=>{if(e.target.id==='next'){step++;document.querySelector('main').innerHTML=step===1?'<h1>Application Questions</h1><label>Country<select id="country" required><option></option><option>United States</option></select></label><button id="next">Save and Continue</button>':'<h1>Review</h1><button id="submit" onclick="window.submitted=true">Submit application</button>';}});
-    </script>`);
-    let checkpoints=0;
-    await prepareApplication({
-      observe:async()=>({signature:await page.locator('h1').innerText(),controls:await page.locator('input,select').count(),review:await page.locator('#submit').count()>0,errors:0}),
-      fill:async()=>{const fields=await inspectCustomerFields(page);const answers=fields.map(field=>({...field,value:field.id==='city'?'Austin':'United States'}));const result=await fillCustomerFields(page,answers);const checked=await verifyApplicationPage(page,answers);return {verified:checked.ok,unresolved:[...result.unresolved,...checked.issues]};},
-      advance:async()=>page.locator('#next').click(),checkpoint:async()=>checkpoints++,report:async()=>{},isStopped:()=>false,wait:async()=>{}
-    });
-    assert.equal(checkpoints,2);assert.equal(await page.locator('h1').innerText(),'Review');assert.equal(await page.evaluate(()=>window.submitted),false);
+    for (let job = 1; job <= 5; job++) {
+      const page = await browser.newPage();
+      await page.setContent(`<main><h1>My Information</h1><label>City<input id="city" required></label><button id="next">Save and Continue</button></main><script>
+        window.submitted=false;let step=0;
+        document.addEventListener('click',e=>{if(e.target.id==='next'){step++;document.querySelector('main').innerHTML=step===1?'<h1>Application Questions</h1><label>Country<select id="country" required><option></option><option>United States</option></select></label><button id="next">Save and Continue</button>':'<h1>Review</h1><button id="submit" onclick="window.submitted=true">Submit application</button>';}});
+      </script>`);
+      let checkpoints=0;
+      await prepareApplication({
+        observe:async()=>({signature:await page.locator('h1').innerText(),controls:await page.locator('input,select').count(),review:await page.locator('#submit').count()>0,errors:0}),
+        fill:async()=>{const fields=await inspectCustomerFields(page);const answers=fields.map(field=>({...field,value:field.id==='city'?'Austin':'United States'}));const result=await fillCustomerFields(page,answers);const checked=await verifyApplicationPage(page,answers);return {verified:checked.ok,unresolved:[...result.unresolved,...checked.issues]};},
+        advance:async()=>page.locator('#next').click(),checkpoint:async()=>checkpoints++,report:async()=>{},isStopped:()=>false,wait:async()=>{}
+      });
+      assert.equal(checkpoints,2,`Job ${job} must complete both pages`);assert.equal(await page.locator('h1').innerText(),'Review');assert.equal(await page.evaluate(()=>window.submitted),false);
+      await page.close();
+    }
   } finally {await browser.close();}
 });
 
@@ -83,19 +86,27 @@ test('Workday questionnaire legends identify generic Select One controls and an 
   } finally {await browser.close();}
 });
 
+import { inspectAuthenticationActions } from '../src/services/applicationAuthenticationDecisions.js';
 import { employerSigninLoop } from '../src/services/employerSigninLoop.js';
 test('job workflow clicks Apply automatically before the header Sign In route',async()=>{
   const browser=await chromium.launch({headless:true,...(process.env.AGENT_TEST_BROWSER?{executablePath:process.env.AGENT_TEST_BROWSER}:{})});
   try {
     const page=await browser.newPage();
-    await page.setContent(`<button id="header">Sign In</button><button id="apply">Apply</button><script>
+    const jobUrl = 'https://fixture.example/jobs/1';
+    await page.route(jobUrl, route => route.fulfill({ contentType: 'text/html', body: `<button id="header">Sign In</button><button id="apply">Apply</button><script>
       window.applyOpened=false;window.headerClicked=false;
       header.onclick=()=>window.headerClicked=true;
       apply.onclick=()=>{window.applyOpened=true;document.body.innerHTML='<label>Email<input type="email"></label><label>Password<input type="password"></label><button id="login">Sign In</button>';document.getElementById('login').onclick=()=>document.body.innerHTML='<span>customer@example.com</span><button>Sign Out</button>';};
-    </script>`);
+    </script>` }));
+    await page.goto(jobUrl);
+    const actions = await inspectAuthenticationActions(page, jobUrl, 'customer@example.com', false);
+    assert.deepEqual(actions.map(item => item.action), ['open_application']);
     const result=await employerSigninLoop(page,{email:'customer@example.com',password:'fixture-only',hasEmployerAccount:true,allowSignup:false});
     assert.equal(await page.evaluate(()=>window.applyOpened),true);
     assert.equal(await page.evaluate(()=>window.headerClicked),false);
     assert.equal(result.state,'waiting');
+    await page.setContent('<h1>Job no longer available</h1><button>Sign In</button>');
+    const expired = await inspectAuthenticationActions(page, jobUrl, 'customer@example.com', false);
+    assert.deepEqual(expired.map(item => item.action), ['observe_auth']);
   } finally {await browser.close();}
 });

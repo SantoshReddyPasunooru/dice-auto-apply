@@ -27,14 +27,15 @@ function inspect(run,resume){
     const start=body.toLowerCase().indexOf('resume/cv');
     const resumeText=start>=0?body.slice(start).split(String.fromCharCode(10)+'Websites')[0]:'';
     const resumeVerified=resumeText.includes(${JSON.stringify(resume?.name || '__missing_resume__')});
-    return {resumeVerified,signature:JSON.stringify([new URL(page.url()).pathname,headings,active]),review:await submit.count()>0,controls,errors};
+    const alreadyApplied=/you.?.?ve already applied|already applied for this job/i.test(body);
+    return {resumeVerified,signature:JSON.stringify([new URL(page.url()).pathname,headings,active]),review:await submit.count()>0,controls,errors,alreadyApplied};
   }`]);
   return JSON.parse(result.stdout.match(/### Result\s*\n([\s\S]*?)(?=\n###|$)/)?.[1]||'null');
 }
 const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 function active(id) {const run=getRunById(id);if(!run||run.status==='stopped')throw new Error('Task stopped');return run;}
 async function capture(run) {
-  if(performanceFlags().fastPath){const cached=monitorStatus(run.id),age=Date.now()-Date.parse((cached?.captured_at||'').replace(' ','T')+'Z');if(cached?.capture_ok&&cached.capture_page_key&&age>=0&&age<5000){const response=runCli([`-s=${run.batch_session}`,'run-code',`async page=>JSON.stringify([new URL(page.url()).pathname,await page.getByRole('heading').allTextContents(),await page.locator('[aria-current="step"],[data-automation-id="progressBarActiveStep"]').allTextContents()])`]);const key=JSON.parse(response.stdout.match(/### Result\s*\n([\s\S]*?)(?=\n###|$)/)?.[1]||'null');if(key===cached.capture_page_key)return {captured:true,capturedAt:cached.captured_at,reused:true};}}
+  if(performanceFlags().fastPath){const cached=monitorStatus(run.id),age=Date.now()-Date.parse((cached?.captured_at||'').replace(' ','T')+'Z');if(cached?.capture_ok&&cached.capture_page_key&&age>=0&&age<5000){const response=runCli([`-s=${run.batch_session}`,'run-code',`async page=>JSON.stringify([new URL(page.url()).pathname,await page.getByRole('heading').allTextContents(),await page.locator('[aria-current="step"],[data-automation-id="progressBarActiveStep"]').allTextContents()])`]);const key=JSON.parse(response.stdout.match(/### Result\s*\n([\s\S]*?)(?=\n###|$)/)?.[1]||'null');if(key===cached.capture_page_key)return {captured:true,capturedAt:cached.captured_at,pageKey:cached.capture_page_key,reused:true};}}
   for(let attempt=0;attempt<5;attempt++) {const frame=await captureStageOneMonitor({run:active(run.id),runCli,captureOnly:true});if(frame.captured)return frame;await pause(250);}
   throw new Error('Current browser capture is unavailable; no navigation attempted.');
 }
@@ -53,6 +54,13 @@ process.once('message',async({id})=>{
     await prepareApplication({
       isStopped:()=>!getRunById(id)||getRunById(id).status==='stopped',
       observe:async()=>{selectedResume=applicationResume(active(id),listCustomers().find(person=>person.email===run.email));let current=inspect(active(id),selectedResume);
+        // Confirmed live (Everest, AI Engineer): a job already applied to in an earlier
+        // session lands here with no form controls, no Submit button, and no Next/Save-
+        // and-Continue action available either -- nothing for observe/fill/advance below
+        // to ever act on, so without an explicit check the loop just sat re-observing the
+        // same unchanging page indefinitely rather than erroring or reporting anything.
+        // This is a genuine terminal state, not a stall to retry past.
+        if(current.alreadyApplied) throw new Error('Workday reports this application was already submitted in an earlier session (the page shows "You\'ve already applied for this job"). Nothing left for the bot to do here -- verify in "View My Applications" and mark this job done if so.');
         if(current.review && !current.resumeVerified) {
           if(!getDb().prepare('INSERT OR IGNORE INTO application_agent_resume_repairs(run_id,name) VALUES (?,?)').run(id,selectedResume.name).changes){setPageIssues(id,current.signature,[{label:'Resume/CV',reason:'The selected resume is still missing from final review',kind:'upload'}]);throw new Error('Resume/CV is missing from final review. Submission remains blocked.');}
           recordRunStep(id,'repair_resume','Final review did not contain the selected resume; returning to the upload page once.');
@@ -63,7 +71,7 @@ process.once('message',async({id})=>{
           current=inspect(active(id),selectedResume);
         }
         recordRunStep(id,'inspect_page',current?.signature || 'No page information');return current;},
-      fill:async()=>{try{const frame=await capture(active(id));return await approveStageOneAction(user,id,'fill_profile',frame.capturedAt,true);}catch(error){if(['AGENT_STALE','AGENT_TASK_CHANGED'].includes(error.code)){setPendingQuestions(id,[]);setPageIssues(id,inspect(active(id),selectedResume).signature,[]);return {verified:false,rescan:true,unresolved:[{label:'Page changed',reason:'Refreshing page and confirmed answers before another decision.'}]};}throw error;}},
+      fill:async()=>{try{const frame=await capture(active(id));return await approveStageOneAction(user,id,'fill_profile',frame.capturedAt,true,frame.pageKey);}catch(error){if(['AGENT_STALE','AGENT_TASK_CHANGED'].includes(error.code)){setPendingQuestions(id,[]);setPageIssues(id,inspect(active(id),selectedResume).signature,[]);return {verified:false,rescan:true,unresolved:[{label:'Page changed',reason:'Refreshing page and confirmed answers before another decision.'}]};}throw error;}},
       advance:async()=>{
         const run=active(id),fresh=await capture(run),available=monitorStatus(id).actions;
         const next=available.includes('save_continue')?'save_continue':available.includes('next_page')?'next_page':null;

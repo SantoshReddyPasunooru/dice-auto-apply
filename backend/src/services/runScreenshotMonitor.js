@@ -37,6 +37,13 @@ export async function captureRunScreenshot(run, runCli, { force = false, forceCo
       // to find its own tab again after that redirect.
       page = (${applicationProofTab.toString()})(page, ${Number(run.id)}, ${JSON.stringify(run.tab_index ?? null)});
       if (!page) throw new Error('No matching employer tab is available');
+      // Backstop for a network-blocking route (installed by probeSubmit's validation
+      // click) that failed to get cleaned up -- a run just sitting here waiting on a
+      // human (reviewing the form, solving a captcha) should never have one active, and
+      // a leftover block silently eats the real Submit click once they get to it. This
+      // ticks every ~10s for the run's whole open life, so it clears any stuck block
+      // well before a human finishes reviewing.
+      await page.unroute('**/*').catch(() => {});
       const host = new URL(page.url()).hostname;
       const confirmed = ${forceConfirmed} || (${canCaptureSubmissionProof(run, { force })} && await (${applicationWasSubmitted.toString()})(page));
       const image = await page.screenshot({ type: 'png', fullPage: confirmed, scale: 'css', animations: 'disabled', mask: [page.locator('input,textarea,[contenteditable="true"]')], timeout: 5000 });

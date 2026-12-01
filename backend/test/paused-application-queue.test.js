@@ -29,11 +29,26 @@ const { saveProfile, listCustomers } = await import('../src/services/profileServ
 const { customerSetupFlags } = await import('../src/services/chromeProfileService.js');
 const { strictProfileReadiness } = await import('../src/services/strictProfileReadiness.js');
 const { saveApplicationPassword } = await import('../src/services/applicationPasswordService.js');
-const { sweepQueuedRuns, sweepContinuingRuns, stopRun, pauseRun, continueRun } = await import('../src/services/applyRunService.js');
+const { startRuns, executeLaunchRun, sweepQueuedRuns, sweepContinuingRuns, stopRun, pauseRun, continueRun } = await import('../src/services/applyRunService.js');
+
+// liveReusableRunForEmail (browserSessionLiveness.js) confirms a "reusable" row by
+// pgrep-matching a real OS process for "cliDaemon.js <session> " -- added after this file
+// was first written, to fix session reuse blindly trusting a DB row whose actual browser
+// had already closed (see that module's own comment for the live incident). A fake session
+// name with nothing behind it now correctly reads as NOT reusable, same as a genuinely
+// closed one would -- so these fixtures need a real, if otherwise-idle, process whose
+// command line actually contains that session name for pgrep to find, not just a DB row.
+const fakeDaemons = [];
+function spawnFakeDaemon(session) {
+  const child = childProcess.spawn(process.execPath, ['-e', 'setInterval(() => {}, 100000)', 'cliDaemon.js', session, 'fixture'], { stdio: 'ignore' });
+  fakeDaemons.push(child);
+  return child;
+}
 
 test.after(() => {
   childProcess.fork = realFork;
   syncBuiltinESMExports();
+  for (const child of fakeDaemons) { try { child.kill('SIGKILL'); } catch { /* already gone */ } }
   fs.rmSync(root, { recursive: true, force: true });
 });
 
@@ -70,6 +85,41 @@ function seedCustomer(forEmail = email) {
   saveApplicationPassword(forEmail, 'test-password');
 }
 
+// By explicit admin request, Workday jobs are manual-only (same treatment as Lever --
+// see workdayManualOnlyMessage): the bot never signs in or fills anything, so they go
+// through the exact same generic launch/queue path as any other ATS, not the old,
+// Workday-specific Stage 1 sign-in worker.
+test('Company Apply treats Workday jobs as manual-only and still queues them one at a time for one customer', async () => {
+  const customer = 'workday-batch@example.test';
+  seedCustomer(customer);
+  const batch = [];
+  for (let number = 1; number <= 5; number++) {
+    const url = `https://example.wd5.myworkdayjobs.com/External/job/Test/Test_R${number}`;
+    insertJobLink({ url });
+    const { runs: [run] } = await startRuns(admin, { url, emails: [customer] });
+    batch.push(run);
+  }
+  assert.deepEqual(batch.map(run => run.status), ['opening', 'queued', 'queued', 'queued', 'queued']);
+  for (const [index, run] of batch.entries()) {
+    const launch = workers.find(worker => worker.file === 'applyRunWorker.js' && worker.message.args[0].id === run.id);
+    assert.ok(launch, `Job ${index + 1} should dispatch through the generic launch worker, not a Workday Stage 1 sign-in`);
+    // Simulates exactly what the real forked applyRunWorker.js process does in
+    // production (see applyRunWorker.js) -- must never open Chrome, just mark the run
+    // for the admin to finish by hand.
+    await executeLaunchRun(...launch.message.args);
+    const updated = runs.getRunById(run.id);
+    assert.equal(updated.status, 'needs_input');
+    assert.match(updated.error, /Workday applications are completed entirely by hand/);
+    assert.equal(updated.tab_index, null, 'a manual-only job should never get an open browser tab');
+    for (const later of batch.slice(index + 1)) assert.equal(runs.getRunById(later.id).status, 'queued');
+    // dispatchWorker's own 'exit' handler is what actually promotes the next queued job
+    // once this one settles on 'needs_input' (see dispatchWorker in applyRunService.js) --
+    // same as the real forked process exiting after executeLaunchRun resolves.
+    launch.emit('exit', 0);
+  }
+  assert.deepEqual(batch.map(run => runs.getRunById(run.id).status), Array(5).fill('needs_input'));
+});
+
 test('paused applications release their profile, keep their browser, and resume in turn', async () => {
   seedCustomer();
   insertJobLink({ url: greenhouse });
@@ -77,12 +127,17 @@ test('paused applications release their profile, keep their browser, and resume 
   saveJobFields(greenhouse, [{ label: 'First Name', role: 'textbox', required: true }]);
 
   const session = 'stage1-test-session';
+  spawnFakeDaemon(session);
+  await new Promise((resolve) => setTimeout(resolve, 50));
   const pausedId = insertWithTab(workday, session, 'needs_input');
   const legacy = runs.insertQueuedRun({ job_url: greenhouse, email });
   const queued = runs.insertQueuedRun({ job_url: workday, email });
 
   sweepQueuedRuns();
-  const legacyWorker = workers.find((worker) => worker.file === 'applyRunWorker.js');
+  // Filters by run id, not just file name -- the shared `workers` array now also
+  // accumulates every Workday job's own applyRunWorker.js dispatch from the manual-only
+  // test above, since Workday no longer gets a separately-named Stage 1 worker file.
+  const legacyWorker = workers.find((worker) => worker.file === 'applyRunWorker.js' && worker.message.args[0].id === legacy.id);
   assert.equal(legacyWorker.message.action, 'launch');
   assert.equal(legacyWorker.message.args[0].id, legacy.id);
   assert.equal(legacyWorker.message.args[4].batchSession, session);
@@ -93,27 +148,34 @@ test('paused applications release their profile, keep their browser, and resume 
   runs.updateRun(pausedId, { status: 'continuing' });
   sweepContinuingRuns();
   assert.equal(runs.getRunById(pausedId).status, 'continuing');
-  assert.equal(workers.some((worker) => worker.file === 'automaticApplicationWorker.js'), false);
+  assert.equal(workers.some((worker) => worker.file === 'automaticApplicationWorker.js' && worker.message.id === pausedId), false);
 
   runs.updateRun(legacy.id, { status: 'needs_input', tab_index: 1 });
   legacyWorker.emit('exit', 0);
   assert.equal(runs.getRunById(queued.id).status, 'queued');
   sweepContinuingRuns();
-  const resumed = workers.find((worker) => worker.file === 'automaticApplicationWorker.js');
+  const resumed = workers.find((worker) => worker.file === 'automaticApplicationWorker.js' && worker.message.id === pausedId);
   assert.equal(resumed.message.id, pausedId);
 
   runs.updateRun(pausedId, { status: 'waiting' });
   resumed.emit('exit', 0);
   sweepQueuedRuns();
-  const promoted = workers.find((worker) => worker.file === 'stageOneWorker.js');
-  assert.equal(promoted.message.reuseSession, true);
-  assert.equal(promoted.message.run.batch_session, session);
-  assert.equal(runs.getRunById(queued.id), null);
+  // Workday is manual-only now (see workdayManualOnlyMessage), so this second queued
+  // Workday job is promoted through the same generic launch path as the greenhouse job
+  // above, not a Workday-specific Stage 1 worker -- it still correctly reuses the
+  // already-open browser session the paused Workday job (pausedId) left behind, since
+  // that row has its own real tab_index and a live daemon (see reusableRunForEmail /
+  // liveReusableRunForEmail).
+  const promoted = workers.find((worker) => worker.file === 'applyRunWorker.js' && worker.message.action === 'launch' && worker.message.args[0].id === queued.id);
+  assert.ok(promoted, 'the queued Workday job should be promoted through the generic launch path');
+  assert.equal(promoted.message.args[4].batchSession, session);
+  assert.equal(promoted.message.args[4].isFirst, false);
+  assert.equal(runs.getRunById(queued.id).status, 'opening');
 
   await stopRun(admin, pausedId);
   assert.equal(runs.getRunById(pausedId).status, 'stopped');
   assert.equal(runs.getRunById(legacy.id).status, 'needs_input');
-  assert.equal(runs.getRunById(promoted.message.run.id).status, 'opening');
+  assert.equal(runs.getRunById(promoted.message.args[0].id).status, 'opening');
 });
 
 test('pausing an active task frees the queue for the next job, in the same browser session', async () => {
@@ -127,6 +189,8 @@ test('pausing an active task frees the queue for the next job, in the same brows
   saveJobFields(jobB, [{ label: 'First Name', role: 'textbox', required: true }]);
 
   const session = 'pause-test-session';
+  spawnFakeDaemon(session);
+  await new Promise((resolve) => setTimeout(resolve, 50));
   const activeId = insertWithTab(jobA, session, 'filling', pauseEmail);
   const queuedB = runs.insertQueuedRun({ job_url: jobB, email: pauseEmail });
 

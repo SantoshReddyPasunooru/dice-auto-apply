@@ -343,6 +343,16 @@ export function answerFor(label, profile = {}) {
   const parts = String(profile.name || '').trim().split(/\s+/);
   const first = parts[0] || '';
   const last = parts.slice(1).join(' ');
+  // Confirmed live (Jobgether, on Lever): a bare "Full name" field -- one combined box,
+  // not split First/Last like every other case here -- matched none of these rules and
+  // fell all the way through to the LLM gap-answer path on every single run, which
+  // returned the literal string "Not specified" at zero confidence instead of ever
+  // actually knowing the person's own name. That bad answer then got cached and reused on
+  // every later job needing this exact field, for any company. The person's full name is
+  // never actually unknown -- it's the one piece of profile data every question on this
+  // page already derives first and last from two lines up -- so answer it directly instead
+  // of ever letting this become a "gap" at all.
+  if (/full.?name|^name\b|your name/i.test(text) && !/first|last|given|family|surname|preferred|user/i.test(text)) return profile.name || '';
   if (/first.?name|given.?name|preferred first/i.test(text)) return first;
   if (/last.?name|family.?name|surname/i.test(text)) return last;
   if (/email/i.test(text) && !/school|college|univers/i.test(text)) return profile.email || '';

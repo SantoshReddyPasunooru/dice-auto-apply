@@ -20,10 +20,68 @@ test('validates the provider filters and preserves explicit false values', () =>
   assert.equal(normalizeCareerSearchFilters({ keyword: ' Engineer , Data Scientist ,Engineer' }).keyword, 'Engineer , Data Scientist ,Engineer');
   for (const body of [
     { maxItems: 51 }, { remoteOnly: 'false' }, { datePosted: 'week' }, { proxyEnabled: true }, { sources: ['x?y'] },
-    { keyword: 'A, B, C, D, E, F' },
+    { keyword: 'A, B, C, D, E, F' }, { companies: [''] }, { companies: 'amazon' },
   ]) {
     assert.throws(() => normalizeCareerSearchFilters(body), { status: 400 });
   }
+});
+
+// Employer names like "amazon"/"google" aren't ATS platform IDs -- the provider's own
+// `sources` filter silently matches nothing for them, so they need their own filter that
+// maps to a separate provider input (companies_include), not into `sources`.
+test('company names go through their own filter, separate from ATS source', async () => {
+  const calls = [];
+  const service = createCareerSiteSearch({
+    fetchImpl: async (url, options) => {
+      calls.push({ url, options });
+      if (calls.length === 1) return Response.json({ data: { id: 'run-b', status: 'SUCCEEDED', defaultDatasetId: 'data-b' } });
+      return Response.json([]);
+    },
+    getToken: () => 'fixture-token', getSavedJobs: () => [], pollMs: 0,
+  });
+  const start = service.start(admin, { sources: ['greenhouse'], companies: [] });
+  await settled(service, start.searchId);
+  const body = JSON.parse(calls[0].options.body);
+  assert.deepEqual(body.sources, ['greenhouse']);
+  assert.equal(body.companies_include, undefined);
+});
+
+// Confirmed live: the provider's own "sources" and "companies_include" combine as AND
+// within one run -- "greenhouse" sources plus "amazon" companies in a single request asks
+// for jobs that are BOTH, which came back nearly empty live since mega-employers like
+// Amazon essentially never post through these ATS platforms. An admin picking both filters
+// wants either group, not their intersection, and the provider has no way to express that
+// in one call -- so this runs sources and companies as two separate searches and merges
+// their results, instead of asking for an AND that was never going to find anything.
+test('ATS source and Company combine as OR -- two separate provider searches, merged', async () => {
+  const calls = [];
+  const service = createCareerSiteSearch({
+    fetchImpl: async (url, options) => {
+      calls.push({ url, options });
+      if (url.includes('/runs?')) {
+        const body = JSON.parse(options.body);
+        const key = body.sources ? 'sources' : 'companies';
+        return Response.json({ data: { id: `run-${key}`, status: 'SUCCEEDED', defaultDatasetId: `data-${key}` } });
+      }
+      if (url.includes('data-sources/')) {
+        return Response.json([{ title: 'Role A', apply_url: 'https://boards.greenhouse.io/x/jobs/1/apply', source: 'greenhouse', company: 'Gelber Group' }]);
+      }
+      if (url.includes('data-companies/')) {
+        return Response.json([{ title: 'Role B', apply_url: 'https://amazon.jobs/jobs/2', source: 'amazonjobs', company: 'Amazon' }]);
+      }
+      return Response.json([]);
+    },
+    getToken: () => 'fixture-token', getSavedJobs: () => [], pollMs: 0,
+  });
+  const start = service.start(admin, { sources: ['greenhouse'], companies: ['amazon'] });
+  const result = await settled(service, start.searchId);
+  const runCalls = calls.filter((call) => call.url.includes('/runs?'));
+  assert.equal(runCalls.length, 2);
+  const bodies = runCalls.map((call) => JSON.parse(call.options.body));
+  assert.ok(bodies.some((body) => body.sources?.length && !body.companies_include));
+  assert.ok(bodies.some((body) => body.companies_include?.length && !body.sources));
+  assert.equal(result.status, 'completed');
+  assert.deepEqual(result.jobs.map((job) => job.company).sort(), ['Amazon', 'Gelber Group']);
 });
 
 test('tracks one run, scopes results to the admin, and normalizes and deduplicates its own dataset', async () => {

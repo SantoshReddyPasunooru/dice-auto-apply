@@ -45,3 +45,20 @@ test('unavailable jobs stop suggesting account or application actions',async()=>
   const status=monitorStatus(5);
   assert.equal(status.step,'job_unavailable');assert.deepEqual(status.actions,[]);assert.match(status.message,/unavailable/);
 });
+test('a Workday security check suppresses background controls until the job returns', async () => {
+  const blocked = { ...run, id: 6 };
+  const capture = evidence => captureStageOneMonitor({
+    run: blocked,
+    captureOnly: true,
+    runCli: () => ({
+      status: 0,
+      stdout: '### Result\n' + JSON.stringify({ image: Buffer.from('frame').toString('base64'), evidence }),
+    }),
+  });
+  await capture({ challenge: true, entryActions: ['open_application'], navigationActions: ['next_page'] });
+  assert.equal(monitorStatus(blocked.id).step, 'security_check');
+  assert.deepEqual(monitorStatus(blocked.id).actions, []);
+  assert.match(monitorStatus(blocked.id).message, /Support ID/);
+  await capture({ entryActions: ['open_application'] });
+  assert.deepEqual(monitorStatus(blocked.id).actions, ['open_application', 'recheck']);
+});

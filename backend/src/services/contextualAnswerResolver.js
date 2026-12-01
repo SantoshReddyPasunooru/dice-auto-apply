@@ -5,7 +5,7 @@ import {matchDisclosureOption} from './disclosureOptionMatch.js';
 const norm=value=>String(value??'').toLowerCase().replace(/[.’']/g,'').replace(/[^a-z0-9+]+/g,' ').trim();
 const alias=value=>{const s=norm(value);return /^(mobile|cell|cell phone|mobile phone|cellular)$/.test(s)?'mobile':/^(usa|us|united states|united states of america)$/.test(s)?'united states':/^(true|yes)$/.test(s)?'yes':/^(false|no)$/.test(s)?'no':s;};
 // These declarations never use an unconstrained semantic option choice.
-export const protectedQuestion=label=>/citizen|national|visa|sponsor|authoriz|legally|criminal|disab|gender|race|ethnic|hispanic|veteran|ever.*(?:employ|work)|previous.*employ|consent|opt.in|sms|whatsapp|terms|certif|attest|essential functions|preferred qualifications|armed forces|military|agreement or policy/i.test(label);
+export const protectedQuestion=label=>/citizen|national|visa|sponsor|authoriz|legally|criminal|disab|gender|race|ethnic|hispanic|veteran|ever.*(?:employ|work)|previous.*employ|previously applied|relatives?|predecessor firms?|temporary agency|(?:may|can) we contact|hear about|how.*find.*(?:job|position)|consent|opt.in|sms|whatsapp|terms|certif|attest|essential functions|preferred qualifications|armed forces|military|agreement or policy/i.test(label);
 export async function resolveContextualAnswer({field,context,run,value,source,chooseEquivalent,chooseFact}){
  const fact=retrieveCustomerAnswer({profile:context.profile,saved:context.savedAnswers,run,label:field.label});
  let intended=value??fact?.value;

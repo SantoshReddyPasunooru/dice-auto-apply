@@ -3,13 +3,12 @@ import { hasStageActionForEmail } from './stageOneActions.js';
 import {cancelAgentDecisions} from './applicationDecisionStore.js';
 import { cancelBrowserCommands } from './browserOwnership.js';
 import { requireCompleteProfile } from './strictProfileReadiness.js';
-import { isWorkdayJob } from './atsRouting.js';
+import { isWorkdayJob, isLeverJob } from './atsRouting.js';
 import { startAutomaticApplication } from './automaticApplicationService.js';
-import { startStageOne, stageOneReadiness } from './stageOneService.js';
 import { stageWorkers, stageMonitorWorkers } from './stageOneService.js';
 import { ensureRunScreenshotMonitor, runScreenshotWorkers, captureRunScreenshot } from './runScreenshotMonitor.js';
 import { verifyCustomerSignin } from './chromeSigninService.js';
-import { fork, execFile } from 'node:child_process';
+import { fork, execFile, execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { answersFor, questionKey, listAnswers } from '../models/applicationAnswerModel.js';
 import * as applyRunModel from '../models/applyRunModel.js';
@@ -30,8 +29,9 @@ import { openHeaded, parseTabList } from './playwrightCli.js';
 import { bindQuestions, playbookFromQuestions, remainingRequired, valuesByLabel } from './formQuestions.js';
 import { normalizeJobUrl } from './jobLinkService.js';
 import { listCustomers } from './profileService.js';
-import { profileFlags, prepareCustomerChrome } from './chromeProfileService.js';
-import { enterApplicationTrace, timingSummary, beginTiming, timed } from './applicationPerformance.js';
+import { profileFlags, prepareCustomerChrome, customerSetupFlags, clearCrashedExitState } from './chromeProfileService.js';
+import { liveReusableRunForEmail, isCustomerBrowserOpen } from './browserSessionLiveness.js';
+import { enterApplicationTrace, timingSummary, beginTiming, timed, recoverApplicationTimings } from './applicationPerformance.js';
 import { safeEmail } from '../lib/files.js';
 
 function requireAdmin(user) {
@@ -56,27 +56,10 @@ function requireSavedJob(rawUrl) {
 export async function startRuns(user, { url, emails } = {}) {
   requireAdmin(user);
   const job = requireSavedJob(url);
-  if (isWorkdayJob(job.url)) {
-    const selected = [...new Set((emails || []).map((email) => String(email).trim().toLowerCase()).filter(Boolean))];
-    if (!selected.length) throw Object.assign(new Error('Pick at least one customer.'), { status: 400 });
-    const customers = listCustomers();
-    const readinessByEmail = new Map(selected.map((email) => [email, stageOneReadiness(user, email, job.url)]));
-    for (const [email, readiness] of readinessByEmail) {
-      if (!readiness.profileReady || !readiness.chromeReady || !readiness.passwordReady) throw Object.assign(new Error(`${email}: ${readiness.nextAction}`), { status: 400 });
-    }
-    const posting = getJobDescription(job.url);
-    const jobTitle = posting?.title || job.title || '';
-    const results = selected.map((email) => {
-      // Already applying somewhere for this customer -- queue this job instead of
-      // rejecting the whole batch. It starts automatically once they're free.
-      if (readinessByEmail.get(email).running || hasQueuedRun(email) || profileBrowserInUse(email)) {
-        const person = customers.find((p) => p.email === email);
-        return applyRunModel.insertQueuedRun({ job_url: job.url, job_title: jobTitle, company: job.company || '', email, name: person?.name || email });
-      }
-      return startStageOne(user, { email, url: job.url });
-    });
-    return { runs: results, stage: 'employer_signin' };
-  }
+  // Workday used to get its own Stage 1 employer-sign-in branch here. By explicit admin
+  // request (see workdayManualOnlyMessage), Workday is now manual-only like Lever, so it
+  // falls through the exact same generic path below -- launchRun/executeLaunchRun already
+  // stop it before ever opening Chrome.
   // [] here covers both "gated behind a login/signup wall" and "the pre-read
   // timed out without finding the form" -- either way there's nothing
   // job-specific to validate against up front. executeLaunchRun re-reads the
@@ -178,6 +161,39 @@ export async function startRuns(user, { url, emails } = {}) {
 }
 
 const MAX_FILL_PASSES = 1;
+
+// Confirmed live (Jobgether, on Lever): once a page shows its own "There was an error
+// verifying your application" banner -- from an earlier blocked/incomplete submit attempt
+// -- it stays wedged there. Every further attach/fill attempt on that SAME page instance
+// keeps failing the same way, not because the attach or fill mechanism is wrong, but
+// because the page's own client-side state never recovers on its own; a full reload is
+// the only thing that actually clears it. Shared by runFillLoop's first pass and
+// attachResumeToRun below -- every entry point that lands on a stale tab needs the exact
+// same recovery.
+const STUCK_VERIFY_ERROR_RE = /there was an error verifying your application/i;
+
+// Confirmed live (Jobgether, on Lever, repeatedly): neither the automated fill loop nor
+// even one single admin-triggered resume upload could be made safe -- Lever's own bot-
+// detection reads the window's Playwright/CDP control itself, not just what gets clicked
+// in it, so the submit kept failing with Lever's own "error verifying" banner even on a
+// fully-correct, 100% human-driven click. The only genuinely clean fix is to never open a
+// Lever job in this managed Chrome at all -- point the admin at the raw job link to open in
+// their own separate, ordinary browser instead, same as if this tool didn't exist for it.
+function leverManualOnlyMessage(jobUrl) {
+  return `Lever applications must be completed entirely by hand in your own ordinary browser -- not this Chrome window, which is Playwright-controlled and that alone is enough to trip Lever's own CAPTCHA/verification checks, regardless of what does or doesn't get automated in it. Open this link yourself: ${jobUrl}`;
+}
+
+// By explicit admin request: stop the Workday Stage 1 automation (employer sign-in,
+// account creation/signup, and the automatic application fill loop) from running at all
+// for new jobs -- the admin reviews and fills every Workday application by hand instead.
+// Routed through the same "never open Chrome, point at the raw link" treatment Lever
+// already gets just above, for a different reason (admin preference here, not Lever's own
+// bot-detection) -- see startRuns and promoteNextQueuedRun, which no longer take the
+// separate Stage 1 (startStageOne) branch for Workday jobs and fall through to this same
+// generic launch path instead.
+function workdayManualOnlyMessage(jobUrl) {
+  return `Workday applications are completed entirely by hand for now -- the bot will not sign in to the employer account, create an account, or fill any fields. Open this link yourself: ${jobUrl}`;
+}
 
 function sleep(ms) {
   const finishTiming = beginTiming('fill.sleep');
@@ -294,6 +310,15 @@ async function runFillLoop(run, session, person, playbook, runId) {
     // that controls scrolled out of the viewport by probeSubmit's Submit click are still
     // reachable (the scan snapshot captured the full form including those controls).
     if (pass === 0) {
+      // Confirmed live (Jobgether, on Lever): a page already showing "There was an error
+      // verifying your application" from an earlier attempt stays wedged there -- filling
+      // it again is just typing into a form the page's own client refuses to move past.
+      // Same recovery as attachResumeToRun below: one reload, before the first fill.
+      const landingTree = waitForForm(run, session);
+      if (STUCK_VERIFY_ERROR_RE.test(landingTree) && runRecord.job_url) {
+        run([`-s=${session}`, 'goto', runRecord.job_url]);
+        waitForForm(run, session);
+      }
       fillFromPlaybook({ session, playbook });
     } else if (retryAnswers.size > 0) {
       fillFromPlaybook({ session, playbook: buildRetryPlaybook(retryAnswers, jobForPlaybook),  });
@@ -392,7 +417,19 @@ async function runFillLoop(run, session, person, playbook, runId) {
         }
         const proposed = await timed('llm.gap_answers', () => proposeGapAnswers(person, gapQuestions, visionOptions));
         for (const [label, value] of Object.entries(proposed.answers || {})) {
-          if (String(value || '').trim()) { retryAnswers.set(label, value); storedAnswers.set(normalizeLabel(label), value); }
+          const trimmed = String(value || '').trim();
+          // Confirmed live (Jobgether): the LLM giving up on a question it should have
+          // been able to answer still returns a non-empty STRING ("Not specified"), which
+          // passed this check as a real answer -- and then got cached in storedAnswers
+          // (and from there into application_answers) and reused as this person's actual
+          // name on every later job that asked for it, for every company, indefinitely.
+          // A placeholder like this is strictly worse than leaving the field genuinely
+          // empty for a human to notice and fill -- never treat it as a real answer worth
+          // typing into a form or remembering for next time.
+          if (trimmed && !/^(not specified|n\/a|none|unknown|not applicable|prefer not to (say|answer))$/i.test(trimmed)) {
+            retryAnswers.set(label, trimmed);
+            storedAnswers.set(normalizeLabel(label), trimmed);
+          }
         }
       } catch (err) {
         console.log(`[fill-loop] run=${runId} pass ${passCount}: LLM failed — ${err?.message}`);
@@ -410,9 +447,26 @@ async function runFillLoop(run, session, person, playbook, runId) {
         sleep(1500);
         run([`-s=${session}`, 'tab-select', String(tabIndex)]);
         waitForForm(run, session);
-        const finalScan = scanEmptyRequiredFields(run, session);
+        // Confirmed live (Jobgether, on Lever): re-running the click-based probe here --
+        // right after JUST attaching a resume -- lands exactly when some ATSes make their
+        // OWN async upload-verification request, which probeSubmit's safety fix (see its
+        // own comment) correctly blocks as an unrelated non-GET network call. The page's
+        // own client then thinks ITS verification failed ("There was an error verifying
+        // your application"), even though the resume genuinely did attach -- and the
+        // retry loop clicking Submit again each time this run gets re-triggered only
+        // compounds it. fillFromPlaybook's own attach path already confirms success for
+        // this one field (see attachResumeToRun / buildBatchFillScript), so when every
+        // label retried this pass was the attach field, trust that confirmation instead
+        // of clicking Submit again -- a click-based probe has nothing left to tell us
+        // that fillFromPlaybook didn't already.
+        const attachOnlyRetry = [...retryAnswers.keys()].every((label) => {
+          const field = snapFields.find((f) => normalizeLabel(f.label) === normalizeLabel(label));
+          return field?.role === 'upload' || /resume|cv/i.test(label);
+        });
         const finalDomLabels = scanDomRequiredFields(run, session).map((f) => f.label);
-        leftoverLabels = [...new Set([...finalScan.required, ...finalDomLabels])];
+        leftoverLabels = attachOnlyRetry
+          ? finalDomLabels
+          : [...new Set([...scanEmptyRequiredFields(run, session).required, ...finalDomLabels])];
       } else {
         leftoverLabels = stillEmpty;
       }
@@ -420,6 +474,68 @@ async function runFillLoop(run, session, person, playbook, runId) {
       break;
     }
     passTiming('ok');
+  }
+
+  // Confirmed live (multiple Lever postings, repeatedly): scanEmptyRequiredFields's own
+  // probeSubmit click -- the only way this whole pass loop ever discovers which required
+  // fields are empty -- can wedge Lever's client in this exact "There was an error
+  // verifying your application" banner as a side effect of the deliberate network block,
+  // regardless of whether the run ends up fully filled or needing more input. Handing the
+  // run off to a human (or a later auto-upload/retry call) without checking for this
+  // leaves them stuck behind a banner that no amount of careful refilling gets past --
+  // the ONLY way out is a reload, same as the recovery already used at the top of pass 0
+  // and in attachResumeToRun. Do that reload now, before handoff, and restore everything
+  // the bot already knows via the same playbook (attach lines included, so a resume that
+  // was just successfully attached this pass gets reattached rather than lost to the
+  // reload) instead of leaving leftoverLabels/status to describe a page that's actually
+  // unusable as handed off.
+  //
+  // Confirmed live (Jobgether): the banner itself (and, worse, Lever's own apparent
+  // self-recovery reload that follows it) doesn't always render by the moment the scan's
+  // probe click returns -- waitForForm here is satisfied the instant ANY textbox is back,
+  // which the earlier fields already were, so it can race ahead of a banner that's still a
+  // beat away from appearing. A check that lands in that gap sees a page that still LOOKS
+  // fine, skips this whole recovery, and hands the run off as "waiting" against whatever a
+  // reload moments later actually leaves on the page. Give it a moment to settle first.
+  sleep(2000);
+  run([`-s=${session}`, 'tab-select', String(tabIndex)]);
+  let finalTree = waitForForm(run, session);
+  if (STUCK_VERIFY_ERROR_RE.test(finalTree) && runRecord.job_url) {
+    run([`-s=${session}`, 'goto', runRecord.job_url]);
+    waitForForm(run, session);
+    fillFromPlaybook({ session, playbook });
+    if (retryAnswers.size > 0) {
+      sleep(1500);
+      run([`-s=${session}`, 'tab-select', String(tabIndex)]);
+      fillFromPlaybook({ session, playbook: buildRetryPlaybook(retryAnswers, jobForPlaybook) });
+    }
+    // Confirmed live (Jobgether): this reload-and-refill was trusted blindly -- the DB got
+    // updated below with whatever leftoverLabels the loop computed BEFORE this reload (back
+    // when the form looked filled, right up until the probe's own network block wiped the
+    // page and triggered this exact recovery), with no check that the refill actually
+    // landed. A resume attach silently missing its own button on the very first snapshot
+    // after a reload (waitForForm only waits for SOME textbox to reappear, not specifically
+    // the attach widget, which can still be mid-render) was reported to the human as
+    // "Ready for review" with no resume attached at all -- worse than doing nothing, since
+    // nothing about the page itself showed the bot thought it had succeeded. Re-check with
+    // a safe, non-probing DOM scan (no Submit click, so it can't retrigger the same banner)
+    // and give the attach one more real attempt before ever handing this off as done.
+    sleep(1500);
+    run([`-s=${session}`, 'tab-select', String(tabIndex)]);
+    finalTree = waitForForm(run, session);
+    let recheckLabels = scanDomRequiredFields(run, session).map((f) => f.label);
+    if (recheckLabels.length) {
+      sleep(1500);
+      run([`-s=${session}`, 'tab-select', String(tabIndex)]);
+      fillFromPlaybook({ session, playbook });
+      sleep(1500);
+      run([`-s=${session}`, 'tab-select', String(tabIndex)]);
+      finalTree = waitForForm(run, session);
+      recheckLabels = scanDomRequiredFields(run, session).map((f) => f.label);
+    }
+    leftoverLabels = STUCK_VERIFY_ERROR_RE.test(finalTree)
+      ? [...new Set([...recheckLabels, 'Application verification error — resubmit manually'])]
+      : recheckLabels;
   }
 
   applyRunModel.updateRun(runId, {
@@ -435,14 +551,46 @@ function hasQueuedRun(email) {
   return applyRunModel.listQueuedRuns().some((run) => run.email === email);
 }
 
+// Confirmed live (Workday Stage 1): used to stop at the in-memory runWorkers/stageWorkers
+// check below -- but those track the WORKER process driving a job, not the Chrome window
+// it opened, and a worker exits (removing its map entry) the instant a job reaches 'error'
+// or 'needs_input', long before anyone actually closes the browser window left open for
+// review. A batch of several Workday jobs for the same customer, started one after another
+// -- each correctly waiting for the previous job's own start call to return, per
+// CompanyApplyBulkPage's own "one job's start at a time" comment -- still raced this stale
+// check: by the time job N's turn came up, job N-1's worker had already exited and this
+// check had already gone back to "not in use," so job N tried to open its OWN fresh Chrome
+// window on the same still-open profile and failed with "This customer Chrome session is
+// already open," one after another down the whole batch. Ask the OS for the real answer
+// instead of trusting in-memory bookkeeping that only ever reflects the WORKER's lifetime.
+// Shared by every call site that's about to decide whether a FRESH launch (or queueing
+// instead) is safe for a customer with no run of its own already claiming the browser.
+// Deliberately NOT used by sweepContinuingRuns below -- that one is resuming a specific
+// row INTO its own already-open window, so the OS-level check here would (and briefly
+// did, confirmed live on Pillsbury/Workday) treat the very window it's about to reuse as
+// a conflict and refuse to ever resume it. otherWorkerActiveForEmail below is the narrower
+// check that call site actually needs: is some OTHER run's worker active right now.
 function profileBrowserInUse(email) {
-  return closingSessions.has(email) || hasStageActionForEmail(email) || [...runWorkers.keys(), ...stageWorkers.keys()]
-    .some((id) => applyRunModel.getRunById(id)?.email === email);
+  if (otherWorkerActiveForEmail(email)) return true;
+  return isCustomerBrowserOpen(email);
+}
+
+function otherWorkerActiveForEmail(email) {
+  if (closingSessions.has(email) || hasStageActionForEmail(email)) return true;
+  return [...runWorkers.keys(), ...stageWorkers.keys()].some((id) => applyRunModel.getRunById(id)?.email === email);
 }
 
 export function promoteNextQueuedRun(email) {
   if (!email) return;
-  if (applyRunModel.hasBusyRunForEmail(email) || profileBrowserInUse(email)) return;
+  // Confirmed live: using the full (OS-aware) profileBrowserInUse here, instead of just
+  // otherWorkerActiveForEmail, meant a customer's own genuinely-open-and-reusable window
+  // (the expected, normal state right after pausing one job so the next queued one can
+  // tab into the SAME browser) made this return before ever reaching the Workday branch's
+  // own startStageOne call or the non-Workday SingletonLock check below -- both of which
+  // already correctly tell a reusable window apart from a genuinely orphaned one. This
+  // blunt top-level check doesn't need to re-decide that; it only needs to know whether
+  // some OTHER run's worker is actively using the browser right now.
+  if (applyRunModel.hasBusyRunForEmail(email) || otherWorkerActiveForEmail(email)) return;
   const queuedRun = applyRunModel.listQueuedRuns().find((row) => row.email === email);
   if (!queuedRun) return;
 
@@ -451,20 +599,10 @@ export function promoteNextQueuedRun(email) {
   if (!job) { applyRunModel.updateRun(queuedRun.id, { status: 'error', error: 'This saved job was removed before your turn came up.' }); return; }
   if (!person) { applyRunModel.updateRun(queuedRun.id, { status: 'error', error: 'This customer was removed before your turn came up.' }); return; }
 
-  if (isWorkdayJob(job.url)) {
-    const readiness = stageOneReadiness({ role: 'admin' }, email, job.url);
-    if (!readiness.profileReady || !readiness.chromeReady || !readiness.passwordReady) {
-      applyRunModel.updateRun(queuedRun.id, { status: 'error', error: readiness.nextAction });
-      return;
-    }
-    try {
-      startStageOne({ role: 'admin' }, { email, url: job.url });
-      applyRunModel.deleteRun(queuedRun.id);
-    } catch (error) {
-      applyRunModel.updateRun(queuedRun.id, { status: 'error', error: error.message });
-    }
-    return;
-  }
+  // Workday used to get its own Stage 1 employer-sign-in branch here. By explicit admin
+  // request (see workdayManualOnlyMessage), Workday is now manual-only like Lever, so it
+  // falls through the exact same generic promotion path below -- launchRun/
+  // executeLaunchRun already stop it before ever opening Chrome.
 
   const savedFields = jobFieldModel.getJobFields(job.url);
   const questions = Array.isArray(savedFields) ? savedFields : [];
@@ -477,7 +615,38 @@ export function promoteNextQueuedRun(email) {
 
   // The dedicated Chrome profile can only be opened once. Keep paused tabs in
   // that browser and open the next application in a separate tab.
-  const reusable = applyRunModel.reusableRunForEmail(email);
+  const reusable = liveReusableRunForEmail(email);
+  // Confirmed live: reusableRunForEmail only looks at 'waiting'/'needs_input'/'paused' rows,
+  // so once every row referencing a still-open window has drifted to 'error' (or that
+  // window was never this customer's most recent run at all), this fell through to "treat
+  // as first launch" and tried to open a brand-new session against a profile Chrome itself
+  // was already holding open -- an instant, guaranteed "already in use" failure. Worse,
+  // nothing here distinguishes that from any other launch failure, so it marked the job
+  // 'error' and let the next sweep tick immediately repeat the exact same mistake on the
+  // NEXT queued job, burning through an entire backlog as instant, misleading "Failed"
+  // jobs within seconds -- none of which had anything wrong with them individually. Chrome
+  // itself always knows the true answer via this one file, independent of any in-memory or
+  // DB bookkeeping, so check it directly before ever attempting a fresh launch: if it's
+  // already open and this run isn't the one reusing it, there is nothing to do yet except
+  // wait for a human to close that window -- leave this job queued rather than failing it.
+  if (!reusable && person.chrome_profile) {
+    const flags = customerSetupFlags(email);
+    // Confirmed live: SingletonLock isn't a reliable enough signal on its own -- this
+    // Chrome build/channel doesn't always leave one behind even while genuinely still
+    // running (it uses RunningChromeVersion instead, see closeCustomerChrome's cleanup
+    // below), so a window that was actually still open went undetected here, and every
+    // queued job behind it then failed the exact same "already in use" way in a row,
+    // over and over, since nothing about a failed attempt ever changes this check's
+    // answer. Ask the OS directly instead of guessing a lock-file name: any process still
+    // holding this exact profile directory open, regardless of what Chrome itself calls
+    // its own lock.
+    let profileBusy = fs.existsSync(path.join(flags.userDataDir, 'SingletonLock'));
+    if (!profileBusy) {
+      try { profileBusy = execFileSync('pgrep', ['-f', flags.userDataDir], { encoding: 'utf8' }).trim().length > 0; }
+      catch { profileBusy = false; }
+    }
+    if (profileBusy) return;
+  }
   let batchSession;
   let isFirst;
   let chromeProfileFlags;
@@ -560,7 +729,15 @@ const MAX_PAGE_ATTEMPTS = 2;
 // The screenshot monitor reads the paused tab without selecting it or clicking
 // its controls. Only the main process dispatches any resulting continuation.
 export function checkNeedsInputProgress(run, cli = runCli) {
-  if (!run || !RECHECKABLE_STATUSES.includes(run.status) || !run.batch_session || run.tab_index == null || isWorkdayJob(run.job_url)) return;
+  // Confirmed live (Jobgether, on Lever): this poller has no way to tell a human actively
+  // working through a manual-only Lever form from the bot stuck re-trying one -- every
+  // edit the human makes changes the required-fields snapshot between polls exactly the
+  // same way a failed auto-retry would, so it kept counting the human's own normal
+  // progress as repeated failed "attempts" and gave up with a confusing "Stopped after 2
+  // automatic attempts" error on a job nothing had automatically attempted at all. A Lever
+  // job is never getting auto-continued either way (see executeLaunchRun/executeContinueRun
+  // above) -- there's nothing for this check to usefully do here but get in the way.
+  if (!run || !RECHECKABLE_STATUSES.includes(run.status) || !run.batch_session || run.tab_index == null || isWorkdayJob(run.job_url) || isLeverJob(run.job_url)) return;
   try {
     const response = cli([`-s=${run.batch_session}`, 'run-code', `async page => {
       // Same reasoning as the screenshot monitor: identify the tab by its
@@ -617,7 +794,7 @@ export function checkNeedsInputProgress(run, cli = runCli) {
 // THIS process's own runWorkers map -- the same one "Stop this task" looks up.
 export function sweepContinuingRuns() {
   for (const run of applyRunModel.listRunsByStatus('continuing')) {
-    if (applyRunModel.hasBusyRunForEmail(run.email, { resuming: true }) || profileBrowserInUse(run.email)) continue;
+    if (applyRunModel.hasBusyRunForEmail(run.email, { resuming: true }) || otherWorkerActiveForEmail(run.email)) continue;
     try {
       if (isWorkdayJob(run.job_url)) {
         applyRunModel.updateRun(run.id, { status: 'awaiting_auth' });
@@ -732,7 +909,24 @@ export async function executeLaunchRun(run, job, person, questions, { batchSessi
   enterApplicationTrace(run.id);
   try {
     requireCompleteProfile(person);
-    if (isWorkdayJob(job.url)) throw new Error('Workday application filling is disabled. Use Open job and sign in for Stage 1.');
+    // By explicit admin request -- see workdayManualOnlyMessage above -- stop before ever
+    // opening Chrome, exactly like the Lever branch just below.
+    if (isWorkdayJob(job.url)) {
+      applyRunModel.updateRun(run.id, { status: 'needs_input', error: workdayManualOnlyMessage(job.url) });
+      return;
+    }
+    // Confirmed live (Jobgether, on Lever, repeatedly): gating only the fill/probe logic
+    // further down wasn't enough -- the submit still failed with Lever's own "error
+    // verifying" banner even on a fully-correct, 100% human-driven submit click, because
+    // the browser window ITSELF is Playwright/CDP-controlled the instant openHeaded below
+    // ever runs, and Lever's bot-detection reads that regardless of whose hand is on the
+    // mouse. The only way to actually remove every trace of automation from a Lever
+    // application is to never open it in this managed Chrome at all -- not fill it, not
+    // probe it, not even navigate to it once. Stop here, before Chrome is ever touched.
+    if (isLeverJob(job.url)) {
+      applyRunModel.updateRun(run.id, { status: 'needs_input', error: leverManualOnlyMessage(job.url) });
+      return;
+    }
     applyRunModel.updateRun(run.id, { status: 'opening' });
     chromeProfileFlags = prepareCustomerChrome(profileFlags(person.chrome_profile, person.email), person.email);
 
@@ -885,6 +1079,10 @@ export async function executeContinueRun(id) {
   if (!run) return;
   const person = listCustomers().find((p) => p.email === run.email);
   if (!person) { applyRunModel.updateRun(id, { status: 'error', error: 'Customer was removed before continuation.' }); return; }
+  if (isLeverJob(run.job_url)) {
+    applyRunModel.updateRun(id, { status: 'needs_input', error: leverManualOnlyMessage(run.job_url) });
+    return;
+  }
   enterApplicationTrace(id);
   try {
     runCli([`-s=${run.batch_session}`, 'tab-select', String(resolveTabIndex(runCli, run))]);
@@ -945,10 +1143,14 @@ function withResumePath(runs, customersByEmail) {
 export function dashboardRuns(user) {
   requireAdmin(user);
   const customersByEmail = new Map(listCustomers().map((person) => [person.email, person]));
+  // dashboard_hidden rows are "Clear all"-ed -- filtered out here only, so every other
+  // reader of these same listXRuns functions (queue promotion, pause/resume, Reports)
+  // keeps seeing them untouched.
+  const visible = (runs) => runs.filter((run) => !run.dashboard_hidden);
   return {
-    queued: withResumePath(applyRunModel.listQueuedRuns(), customersByEmail),
-    active: withResumePath(applyRunModel.listUnclosedRuns(), customersByEmail),
-    closed: withResumePath(applyRunModel.listClosedRuns(), customersByEmail),
+    queued: withResumePath(visible(applyRunModel.listQueuedRuns()), customersByEmail),
+    active: withResumePath(visible(applyRunModel.listUnclosedRuns()), customersByEmail),
+    closed: withResumePath(visible(applyRunModel.listClosedRuns()), customersByEmail),
   };
 }
 
@@ -1016,6 +1218,147 @@ export async function stopRun(user, id) {
   return { ok: true };
 }
 
+function psAux() {
+  return new Promise((resolve) => {
+    execFile('ps', ['aux'], { maxBuffer: 16 * 1024 * 1024 }, (error, stdout) => resolve(error ? '' : stdout));
+  });
+}
+
+// Every playwright-cli daemon currently holding this exact profile directory open --
+// there can genuinely be more than one at once (confirmed live: a retry launched before an
+// earlier stuck one had been dealt with left two daemons pointed at the same profile). Each
+// one's own session name is its first CLI arg, right after the script path.
+async function daemonSessionsForProfile(userDataDir) {
+  const stdout = await psAux();
+  return [...stdout.matchAll(/cliDaemon\.js\s+(\S+)\s+--headed\s+--profile=(\S+)/g)]
+    .filter((match) => match[2] === userDataDir)
+    .map((match) => match[1]);
+}
+
+function anyProcessForProfile(userDataDir) {
+  return new Promise((resolve) => {
+    execFile('pgrep', ['-f', userDataDir], (error, stdout) => resolve(!error && stdout.trim().length > 0));
+  });
+}
+
+function sleepAsync(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// The fix for "This customer Chrome session is already open": stopRun (above) deliberately
+// leaves a customer's shared browser running when another job is still using it, which is
+// correct right up until that shared window itself gets stuck (left open for days, or
+// orphaned by a backend restart) and every NEW launch attempt for this customer fails with
+// the same SingletonLock conflict -- each failed attempt getting its own, never-actually-
+// launched batch_session recorded, so by the time an admin notices, no run row in the DB
+// even points at the one real, stuck Chrome process anymore. Rather than trying to
+// reconstruct which batch_session that was, this goes straight at the OS level: every
+// customer's dedicated Chrome profile lives at a fixed, per-email directory (see
+// customerSetupFlags), so any process still holding it open is found by that path alone,
+// independent of session bookkeeping.
+//
+// Confirmed live: this function's first version went straight to SIGKILL as the only step,
+// reasoning that there's no in-page form state worth preserving on a job being given up on
+// anyway -- true, but it missed that Chrome's own profile (cookies, Google's session state)
+// is NOT disposable the same way, and an abrupt kill can lose or corrupt it well enough that
+// Google itself treats the very next launch as newly signed-out, failing every job behind a
+// sign-in wall that had nothing to do with the job itself. So this now asks every daemon
+// still holding the profile to close its OWN browser gracefully via CDP first (giving Chrome
+// a real chance to flush session/cookie storage), and only escalates to SIGTERM-then-SIGKILL
+// as a safety net for a process a graceful ask didn't reach (an orphaned Chrome whose own
+// daemon already died, for instance).
+export async function closeCustomerChrome(user, email) {
+  requireAdmin(user);
+  const target = String(email || '').trim().toLowerCase();
+  if (!target || !target.includes('@')) {
+    const error = new Error('Pick a customer.');
+    error.status = 400;
+    throw error;
+  }
+  const flags = customerSetupFlags(target);
+  if (!fs.existsSync(flags.userDataDir)) {
+    const error = new Error('No dedicated Chrome profile exists yet for this customer.');
+    error.status = 404;
+    throw error;
+  }
+  closingSessions.add(target);
+  try {
+    for (const session of await daemonSessionsForProfile(flags.userDataDir)) {
+      await new Promise((resolve) => {
+        execFile('playwright-cli', [`-s=${session}`, 'close'], { timeout: 10000 }, () => resolve());
+      });
+    }
+    if (await anyProcessForProfile(flags.userDataDir)) {
+      await new Promise((resolve) => execFile('pkill', ['-TERM', '-f', flags.userDataDir], () => resolve()));
+      for (let attempt = 0; attempt < 20 && await anyProcessForProfile(flags.userDataDir); attempt++) {
+        await sleepAsync(250);
+      }
+      await new Promise((resolve) => execFile('pkill', ['-9', '-f', flags.userDataDir], () => resolve()));
+    }
+    // Confirmed live: RunningChromeVersion is this Chrome build's own process-singleton
+    // marker (the thing promoteNextQueuedRun's busy-check now also checks a real process
+    // for, see above) -- left behind by the exact same stuck/orphaned window this function
+    // exists to clear, and never removed by the classic Singleton* trio alone. A profile
+    // closed here is, by definition, about to be unused until its next real launch, so
+    // this also resets the crashed-exit flag now rather than waiting for openHeaded's own
+    // pre-launch clearCrashedExitState call -- a kill partway through this exact cleanup
+    // (SIGTERM/SIGKILL above) is itself an unclean shutdown that would otherwise leave
+    // Chrome showing its "Restore pages?" prompt on the very next open.
+    for (const name of ['SingletonLock', 'SingletonCookie', 'SingletonSocket', 'RunningChromeVersion']) {
+      try { fs.rmSync(path.join(flags.userDataDir, name), { force: true }); } catch { /* best effort */ }
+    }
+    clearCrashedExitState(flags);
+  } finally {
+    closingSessions.delete(target);
+  }
+  return { ok: true };
+}
+
+// Confirmed live: a bug in promoteNextQueuedRun (now fixed above) let one stuck-open Chrome
+// window cascade through an entire queued backlog, marking dozens of jobs 'error' within
+// seconds for a reason that had nothing to do with any of them individually. Rather than
+// leaving an admin to notice and delete each one by hand, this clears every 'error' row for
+// one customer in one action -- deliberately scoped to 'error' only, never 'stopped' or
+// 'submitted', since those are a real record of what happened and aren't "failed jobs"
+// cluttering the list the same way.
+export async function clearFailedRuns(user, email) {
+  requireAdmin(user);
+  const target = String(email || '').trim().toLowerCase();
+  if (!target || !target.includes('@')) {
+    const error = new Error('Pick a customer.');
+    error.status = 400;
+    throw error;
+  }
+  const ids = applyRunModel.listRunsByStatus('error')
+    .filter((run) => run.email === target)
+    .map((run) => run.id);
+  for (const id of ids) {
+    // application_timing_pending has no ON DELETE CASCADE (unlike
+    // application_submission_proofs, which does) -- confirmed live this leaves orphaned
+    // rows behind otherwise. recoverApplicationTimings is the same cleanup path a normal
+    // interrupted run already goes through, not a one-off reimplementation of it.
+    recoverApplicationTimings(id);
+    applyRunModel.deleteRun(id);
+  }
+  return { ok: true, removed: ids.length };
+}
+
+// "Clear all" button: hides every run (any status -- queued, active, or previously
+// applied) for this customer from the Dashboard in one click, once an admin is done
+// reviewing a batch. Deliberately hides rather than deletes -- unlike clearFailedRuns
+// above, this covers 'submitted' rows too, which Reports' daily counts still need; see
+// hideAllRunsForEmail and dashboardRuns' own filtering.
+export async function clearDashboardForEmail(user, email) {
+  requireAdmin(user);
+  const target = String(email || '').trim().toLowerCase();
+  if (!target || !target.includes('@')) {
+    const error = new Error('Pick a customer.');
+    error.status = 400;
+    throw error;
+  }
+  return { ok: true, cleared: applyRunModel.hideAllRunsForEmail(target) };
+}
+
 const PAUSABLE_STATUSES = ['opening', 'awaiting_auth', 'filling', 'logging_in', 'continuing', 'needs_signup', 'needs_input', 'error', 'waiting'];
 
 // Admin-initiated version of a 'needs_input' pause: stop the active worker but keep the
@@ -1035,16 +1378,47 @@ export async function pauseRun(user, id) {
     error.status = 400;
     throw error;
   }
-  cancelAgentDecisions(run.id);
+  freezeRunWorker(run.id);
+  applyRunModel.updateRun(id, { status: 'paused', error: null });
+  try { promoteNextQueuedRun(run.email); } catch { /* the periodic sweep retries */ }
+  return { ok: true };
+}
+
+// Shared by pauseRun (one job) and pauseAllRuns (every active job for a customer at
+// once): stop whatever worker is actively driving this run, without touching the
+// browser/tab itself -- the whole point of a pause is that the tab is left exactly as a
+// human will find it.
+function freezeRunWorker(id) {
+  cancelAgentDecisions(id);
   const worker = runWorkers.get(id) || stageWorkers.get(id);
   if (worker) {
     try { process.kill(-worker.pid, 'SIGKILL'); } catch (error) { if (error.code !== 'ESRCH') throw error; }
     runWorkers.delete(id);
     stageWorkers.delete(id);
   }
-  applyRunModel.updateRun(id, { status: 'paused', error: null });
-  try { promoteNextQueuedRun(run.email); } catch { /* the periodic sweep retries */ }
-  return { ok: true };
+}
+
+// The "Pause bot" button: one click freezes every currently-active job in this
+// customer's shared Chrome window at once (each tab stays open exactly as it is),
+// instead of clicking "Pause task" on each row individually -- built for handing the
+// whole browser over to a human to manually finish whatever fields the bot couldn't and
+// submit. Deliberately does NOT call promoteNextQueuedRun the way a single pauseRun
+// does -- the point of pausing everything is to stop the bot, not free up the browser
+// for the next queued job to immediately open a new tab while the human is mid-review.
+export async function pauseAllRuns(user, email) {
+  requireAdmin(user);
+  const target = String(email || '').trim().toLowerCase();
+  if (!target || !target.includes('@')) {
+    const error = new Error('Pick a customer.');
+    error.status = 400;
+    throw error;
+  }
+  const runs = applyRunModel.listUnclosedRuns().filter((run) => run.email === target && PAUSABLE_STATUSES.includes(run.status));
+  for (const run of runs) {
+    freezeRunWorker(run.id);
+    applyRunModel.updateRun(run.id, { status: 'paused', error: null });
+  }
+  return { ok: true, paused: runs.length };
 }
 
 // Hands the paused run back to the same 'continuing' pickup sweepContinuingRuns already
@@ -1108,6 +1482,22 @@ function resolveTabIndex(cli, run) {
 // the exact same click-then-CLI-upload path an automatic 'attach' question already uses,
 // just triggered on demand, with whichever resumePath the caller already resolved.
 function attachResumeToRun(run, resumePath, cli) {
+  // Confirmed live (Jobgether, on Lever, repeatedly): tried allowing exactly this one
+  // click-then-upload as the sole exception to an otherwise fully manual Lever job -- still
+  // not enough. The submit kept failing with Lever's own "error verifying" banner even on a
+  // fully-correct, 100% human-driven click, because the window itself is Playwright/CDP-
+  // controlled the moment it's ever opened through this app at all, and Lever's own bot-
+  // detection reads that regardless of which specific action triggered it or whose hand is
+  // on the mouse. executeLaunchRun now never opens a Lever job in this Chrome in the first
+  // place, so there is no real tab left here to reach anyway -- this exists only to give a
+  // clear error instead of a confusing low-level failure for a job opened before that
+  // change. Lever resumes get attached by hand, in a genuinely separate, non-automated
+  // browser, same as the rest of the form.
+  if (isLeverJob(run.job_url)) {
+    const error = new Error(leverManualOnlyMessage(run.job_url));
+    error.status = 400;
+    throw error;
+  }
   if (!resumePath || !fs.existsSync(resumePath)) {
     const error = new Error('That resume file could not be found.');
     error.status = 400;
@@ -1121,7 +1511,11 @@ function attachResumeToRun(run, resumePath, cli) {
   // doing anything else.
   clearPendingFileChoosers(cli, run.batch_session, resumePath);
   cli([`-s=${run.batch_session}`, 'tab-select', String(resolveTabIndex(cli, run))]);
-  const tree = waitForForm(cli, run.batch_session);
+  let tree = waitForForm(cli, run.batch_session);
+  if (STUCK_VERIFY_ERROR_RE.test(tree) && run.job_url) {
+    cli([`-s=${run.batch_session}`, 'goto', run.job_url]);
+    tree = waitForForm(cli, run.batch_session);
+  }
   if (!findAttachButton(tree)) {
     const error = new Error('No upload control was found on this page.');
     error.status = 400;
@@ -1251,6 +1645,42 @@ export async function captureRunScreenshotNow(user, id, cli = runCli) {
   return result;
 }
 
+// "Capture screenshots" on the Dashboard: one click to force-capture every open tab in
+// this customer's shared Chrome window at once, instead of opening each job's own row and
+// clicking "Capture screenshot" individually. Built for Reports -- its evidence pack is
+// only as complete as whichever jobs actually have a saved proof screenshot, and until
+// now that only ever happened automatically (the ~10s background poll) or one job at a
+// time. Reuses captureRunScreenshot exactly as every other screenshot path does: each
+// tab's own identity comes from applicationProofTab's tag match, not blind trust in
+// tab_index, and a tab that doesn't actually look like a real submission just gets a live
+// status image, not a permanent proof -- this never marks anything 'submitted' that
+// captureRunScreenshot itself wouldn't already.
+export async function captureAllTabScreenshots(user, email, cli = runCli) {
+  requireAdmin(user);
+  const target = String(email || '').trim().toLowerCase();
+  if (!target || !target.includes('@')) {
+    const error = new Error('Pick a customer.');
+    error.status = 400;
+    throw error;
+  }
+  const runs = applyRunModel.listUnclosedRuns()
+    .filter((run) => run.email === target && run.batch_session && run.tab_index != null);
+  let captured = 0;
+  let confirmed = 0;
+  const failures = [];
+  for (const run of runs) {
+    try {
+      const result = await captureRunScreenshot(run, cli, { force: true });
+      if (result.captured) captured += 1;
+      if (result.confirmed) confirmed += 1;
+      if (!result.captured) failures.push({ id: run.id, job_title: run.job_title, error: result.message });
+    } catch (error) {
+      failures.push({ id: run.id, job_title: run.job_title, error: error.message });
+    }
+  }
+  return { ok: true, total: runs.length, captured, confirmed, failures };
+}
+
 // The "I submitted this myself" button: unlike captureRunScreenshotNow, this never asks
 // the text check or the vision check whether the page looks submitted -- the admin is
 // directly asserting it, which is more certain than any heuristic trying to infer it. Still
@@ -1364,14 +1794,22 @@ export function retryRun(user, id) {
     error.status = 400;
     throw error;
   }
-  if (isWorkdayJob(job.url)) return startStageOne(user, { email: person.email, url: job.url });
+  // Workday used to get its own Stage 1 retry here. By explicit admin request (see
+  // workdayManualOnlyMessage), Workday is now manual-only like Lever, so a retry falls
+  // through the exact same generic path below -- launchRun/executeLaunchRun already stop
+  // it before ever opening Chrome.
   const questions = jobFieldModel.getJobFields(job.url);
   requireCompleteProfile(person);
   const flags = profileFlags(person.chrome_profile, person.email);
-  if (applyRunModel.hasBusyRunForEmail(orig.email, { exceptId: orig.id }) || profileBrowserInUse(orig.email)) {
+  // Confirmed live: the full (OS-aware) profileBrowserInUse would reject this retry outright
+  // whenever the customer's window happened to be open for a perfectly good, reusable reason
+  // (another paused/needs_input/waiting row) -- otherWorkerActiveForEmail leaves that
+  // decision to liveReusableRunForEmail just below instead, same fix as
+  // promoteNextQueuedRun/sweepContinuingRuns above.
+  if (applyRunModel.hasBusyRunForEmail(orig.email, { exceptId: orig.id }) || otherWorkerActiveForEmail(orig.email)) {
     throw Object.assign(new Error('Another application is running for this profile.'), { status: 409 });
   }
-  const reusable = applyRunModel.reusableRunForEmail(orig.email);
+  const reusable = liveReusableRunForEmail(orig.email);
   const retryBatchSession = reusable?.batch_session || (person.chrome_profile
     ? `apply-${Date.now()}-${safeEmail(orig.email)}`
     : `apply-${Date.now()}`);

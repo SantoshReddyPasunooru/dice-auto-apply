@@ -5,6 +5,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { config } from '../config/index.js';
 import { pageFromCli } from './applyJudge.js';
 import { extractQuestions } from './formQuestions.js';
+import { clearCrashedExitState } from './chromeProfileService.js';
 
 // chrome-extension/tab-groups/ holds a working MV3 extension for grouping tabs by
 // status -- confirmed live it loads and runs correctly via --load-extension, but ONLY
@@ -25,6 +26,11 @@ export function openHeaded(url, { session, userDataDir, profileDirectory } = {})
   if (session) args.push(`-s=${session}`);
   if (userDataDir || profileDirectory) {
     if (!userDataDir || !profileDirectory) throw new Error('Both Chrome profile directory and user data directory are required');
+    // Clears any "Crashed" exit flag left by an earlier unclean shutdown before this
+    // profile opens again -- otherwise Chrome shows its own "Restore pages?" prompt, which
+    // confirmed live can make the very next job opened in it fail with "Could not verify
+    // the application form" (see clearCrashedExitState for the full story).
+    clearCrashedExitState({ userDataDir, profileDirectory });
     const configDir = fs.mkdtempSync(path.join(os.tmpdir(), 'customer-chrome-'));
     const configPath = path.join(configDir, 'config.json');
     fs.writeFileSync(configPath, JSON.stringify({ browser: {

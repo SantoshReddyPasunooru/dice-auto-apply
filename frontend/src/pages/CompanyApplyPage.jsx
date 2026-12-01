@@ -24,7 +24,13 @@ const DEFAULT_FILTERS = {
   remoteOnly: false,
   includeCompanyDetails: true,
   includeSalary: true,
-  sources: '',
+  // Scoped down for now, per request -- only these ATS vendors are fetched from. Clear
+  // this field in Advanced filters (or edit this default) to widen it back out again.
+  sources: 'workday, greenhouse, ashby, lever',
+  // Employer names go in a separate filter from ATS source -- the job search provider's
+  // "sources" field only recognizes ATS platform IDs (greenhouse, lever, etc.) and
+  // silently matches nothing for a company name like "amazon" or "google".
+  companies: 'amazon, google, meta, microsoft',
 };
 
 function truncateWords(text, maxWords = 4) {
@@ -147,6 +153,7 @@ function DiscoverJobsCard() {
 
   function buildBody() {
     const sources = filters.sources.split(',').map((item) => item.trim().toLowerCase()).filter(Boolean);
+    const companies = filters.companies.split(',').map((item) => item.trim()).filter(Boolean);
     return {
       keyword: filters.keyword.trim(),
       location: filters.location.trim(),
@@ -160,12 +167,13 @@ function DiscoverJobsCard() {
       includeCompanyDetails: filters.includeCompanyDetails,
       includeSalary: filters.includeSalary,
       sources,
+      companies,
     };
   }
 
   async function saveToCatalog(fetchedJobs) {
     const payload = fetchedJobs
-      .map((job) => ({ url: job.applicationUrl || job.listingUrl, title: job.title, company: job.company, description: job.description }))
+      .map((job) => ({ url: job.applicationUrl || job.listingUrl, title: job.title, company: job.company, description: job.description, postedDate: job.postedDate }))
       .filter((job) => job.url);
     if (!payload.length) return;
     setSaveNote('');
@@ -332,6 +340,19 @@ function DiscoverJobsCard() {
             </Field>
             <Field label="ATS source (comma-separated, optional)">
               <input value={filters.sources} onChange={(event) => setFilter('sources', event.target.value)} placeholder="greenhouse, lever" />
+              {/* Confirmed live: the provider's own filters combine as AND within one
+                  request, so "greenhouse, lever" sources plus "amazon, google" companies
+                  used to come back almost empty -- those mega-employers essentially never
+                  post through these platforms, so asking for their intersection in one call
+                  found nothing. The backend now runs this filter and Company below as two
+                  separate searches and merges them (OR, not AND) whenever both are set, so
+                  either matching either platform or either company is enough. */}
+              <p className="muted" style={{ fontSize: 12, marginTop: 4 }}>
+                Matches jobs on any of these platforms, OR any company listed below -- not both at once. Set this alone, Company alone, or both together to widen results.
+              </p>
+            </Field>
+            <Field label="Company (comma-separated, optional)">
+              <input value={filters.companies} onChange={(event) => setFilter('companies', event.target.value)} placeholder="airbnb, stripe, notion" />
             </Field>
           </div>
           <div className="level-filter">

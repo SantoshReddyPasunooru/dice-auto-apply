@@ -73,6 +73,21 @@ export async function stopAll(req, res, next) {
   catch (error) { next(error); }
 }
 
+export async function closeChrome(req, res, next) {
+  try { res.json(await applyRunService.closeCustomerChrome(req.user, req.body?.email)); }
+  catch (error) { next(error); }
+}
+
+export async function clearFailed(req, res, next) {
+  try { res.json(await applyRunService.clearFailedRuns(req.user, req.body?.email)); }
+  catch (error) { next(error); }
+}
+
+export async function clearDashboard(req, res, next) {
+  try { res.json(await applyRunService.clearDashboardForEmail(req.user, req.body?.email)); }
+  catch (error) { next(error); }
+}
+
 export async function pause(req, res, next) {
   try {
     const result = await applyRunService.pauseRun(req.user, Number(req.params.id));
@@ -80,6 +95,11 @@ export async function pause(req, res, next) {
   } catch (error) {
     next(error);
   }
+}
+
+export async function pauseAll(req, res, next) {
+  try { res.json(await applyRunService.pauseAllRuns(req.user, req.body?.email)); }
+  catch (error) { next(error); }
 }
 
 export async function continueTask(req, res, next) {
@@ -112,6 +132,15 @@ export async function pickAndUploadResume(req, res, next) {
 export async function captureScreenshot(req, res, next) {
   try {
     const result = await applyRunService.captureRunScreenshotNow(req.user, Number(req.params.id));
+    res.json(result);
+  } catch (error) {
+    next(error);
+  }
+}
+
+export async function captureAllScreenshots(req, res, next) {
+  try {
+    const result = await applyRunService.captureAllTabScreenshots(req.user, req.body?.email);
     res.json(result);
   } catch (error) {
     next(error);

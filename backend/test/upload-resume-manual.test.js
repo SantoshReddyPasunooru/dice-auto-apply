@@ -98,6 +98,50 @@ test('uploadResumeForRun re-resolves a drifted tab_index instead of trusting the
   assert.deepEqual(tabSelectCall, [`-s=upload-test-session`, 'tab-select', '2'], 'should select the tab\'s real current index, not the stale stored one');
 });
 
+// Confirmed live (Jobgether, on Lever): once a page shows its own "There was an error
+// verifying your application" banner from an earlier blocked/incomplete submit attempt,
+// it stays wedged there -- neither auto-upload nor manual-pick could attach a resume
+// afterward, not because either upload mechanism was wrong, but because the page's own
+// client-side state never recovered on its own. uploadResumeForRun must reload the page
+// once it sees this banner, then proceed on the now-clean page.
+test('uploadResumeForRun reloads a page stuck on its own verification error before attaching', async () => {
+  const id = makeRun();
+  const run = (await import('../src/models/applyRunModel.js')).getRunById(id);
+  const calls = [];
+  let snapshotCount = 0;
+  const cli = (args) => {
+    calls.push(args);
+    if (args.includes('snapshot')) {
+      snapshotCount += 1;
+      // Real shape confirmed live: the error banner and real form controls coexist on the
+      // same page (the banner doesn't replace the form) -- include a control here too so
+      // waitForForm's own retry-until-controls-exist loop doesn't spin needlessly.
+      return {
+        stdout: snapshotCount === 1
+          ? `- paragraph: ✱ There was an error verifying your application. Please try again.\n${UPLOAD_SNAPSHOT}`
+          : UPLOAD_SNAPSHOT,
+      };
+    }
+    if (args.includes('run-code')) {
+      return { stdout: `### Result\n${JSON.stringify({ failed: [], pendingUploads: [{ label: 'Resume/CV', value: resumePath }] })}` };
+    }
+    if (args.includes('upload')) return { stdout: 'uploaded' };
+    return { stdout: '' };
+  };
+  const result = await uploadResumeForRun(adminUser, id, cli);
+  assert.equal(result.ok, true);
+  const gotoCall = calls.find((args) => args.includes('goto'));
+  assert.ok(gotoCall, 'should reload the page once it sees the stuck verification error');
+  assert.ok(gotoCall.includes(run.job_url), 'should reload to this same job\'s own URL');
+  const gotoIndex = calls.indexOf(gotoCall);
+  // clearPendingFileChoosers (unrelated to this fix) also issues its own 'upload' calls
+  // before any of this runs, looping until this mock's canned response happens to clear
+  // its own break condition -- the LAST 'upload' call is the real, post-recovery one that
+  // matters here, not whichever 'upload' call happens to come first.
+  const lastUploadIndex = calls.map((args) => args.includes('upload')).lastIndexOf(true);
+  assert.ok(gotoIndex < lastUploadIndex, 'the reload must happen before the resume actually gets uploaded');
+});
+
 test('uploadResumeForRun rejects a run with no open browser tab', async () => {
   const id = makeRun('stopped');
   const { cli } = mockCli();

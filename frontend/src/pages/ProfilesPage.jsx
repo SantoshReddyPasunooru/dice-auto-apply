@@ -820,9 +820,12 @@ export function CustomerDetail() {
         ) : null}
         <Card title="Core Profile">
           <div className="passport-score">
-            <Badge tone={passport.ready ? 'connected' : 'paused'}>
-              {passport.label || 'Core profile 0/20'}
-            </Badge>
+            <div className="passport-score-row">
+              <Badge tone={passport.ready ? 'connected' : 'paused'}>
+                {passport.label || 'Core profile 0/20'}
+              </Badge>
+              <Button type="button" variant="ghost" onClick={() => window.print()}>Print PDF</Button>
+            </div>
             {passport.ready
               ? <p className="muted">Required answers are ready.</p>
               : (
@@ -989,7 +992,95 @@ export function CustomerDetail() {
           {isAdmin ? <p className="muted" style={{ fontSize: 12 }}>Deleting removes this customer’s profile, resume settings, and saved answers. Other customers stay as they are.</p> : null}
         </Card>
       </form>
+      <PrintableProfile title={title} email={email} form={form} resumes={resumes} />
     </>
+  );
+}
+
+// Hidden on screen (see .print-profile in app.css) and shown only when the "Print PDF"
+// button above triggers window.print() -- a dedicated flat report of every Core Profile
+// field, instead of printing the editable accordion form as-is (collapsed sections and
+// input chrome don't make a useful printout). Reuses FIELD_SECTIONS/EEO_TEXT so the
+// printed fields never drift from the editable ones above.
+function PrintableProfile({ title, email, form, resumes }) {
+  const generatedAt = useMemo(() => new Date().toLocaleString(), []);
+  return (
+    <div className="print-profile">
+      <h1>{title}</h1>
+      <p className="print-meta">{form.email || email} &middot; Printed {generatedAt}</p>
+
+      <PrintSection title="Personal information">
+        <PrintRow label="Email" value={form.email || email} />
+        {FIELD_SECTIONS[0].text.map(([key, label]) => (
+          <PrintRow key={key} label={label} value={printFieldValue(form, key)} />
+        ))}
+      </PrintSection>
+
+      {FIELD_SECTIONS.slice(1).map((section) => (
+        <PrintSection key={section.title} title={section.title}>
+          {section.text.map(([key, label]) => (
+            <PrintRow key={key} label={label} value={printFieldValue(form, key)} />
+          ))}
+          {(section.selectKeys || []).map((key) => (
+            <PrintRow key={key} label={selectHeading(key)} value={printFieldValue(form, key)} />
+          ))}
+        </PrintSection>
+      ))}
+
+      <PrintSection title="EEO">
+        {EEO_TEXT.map(([key, label]) => (
+          <PrintRow key={key} label={label} value={form[key]} />
+        ))}
+      </PrintSection>
+
+      <PrintSection title="Resumes">
+        {resumes.files?.length ? (
+          <ul className="print-list">
+            {resumes.files.map((filename) => (
+              <li key={filename}>{filename}{resumes.default === filename ? ' (default)' : ''}</li>
+            ))}
+          </ul>
+        ) : <p>No resumes uploaded.</p>}
+      </PrintSection>
+
+      <PrintSection title="Other documents">
+        {(form.documents || []).length ? (
+          <ul className="print-list">
+            {form.documents.map((doc) => (
+              <li key={doc.filename}>{doc.label || doc.kind} &mdash; {doc.filename}</li>
+            ))}
+          </ul>
+        ) : <p>No extra documents.</p>}
+      </PrintSection>
+    </div>
+  );
+}
+
+function printFieldValue(form, key) {
+  if (PASSPORT_SELECTS[key]) {
+    const value = selectValue(form[key], PASSPORT_SELECTS[key]);
+    return value ? selectLabel(key, value) : '';
+  }
+  if (DETAIL_SELECTS[key]) return String(form[key] ?? DETAIL_SELECTS[key][0]);
+  return form[key];
+}
+
+function PrintSection({ title, children }) {
+  return (
+    <div className="print-section">
+      <h2>{title}</h2>
+      <div className="print-grid">{children}</div>
+    </div>
+  );
+}
+
+function PrintRow({ label, value }) {
+  const text = value === true ? 'Yes' : value === false ? 'No' : value;
+  return (
+    <div className="print-row">
+      <span className="print-label">{label}</span>
+      <span className="print-value">{String(text ?? '').trim() || '—'}</span>
+    </div>
   );
 }
 

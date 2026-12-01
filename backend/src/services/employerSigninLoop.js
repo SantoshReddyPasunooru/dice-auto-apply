@@ -11,8 +11,9 @@ export async function employerSigninLoop(page, { email, password, hasEmployerAcc
       for (let step = 0; step < 10; step++) {
         if (typeof page.url === 'function' && new URL(page.url()).hostname === 'accounts.google.com') return result('awaiting_auth', 'Google account selection or security verification is required. Employer credentials will never be entered into Google.');
         const body = await safeText();
+        if (/^\s*security check\b/.test(body)) return result('awaiting_auth', 'Workday security check is blocking this job. Review the employer tab in Chrome.');
         if(/the page you are looking for doesn.t exist|job.*(?:no longer available|not found)/i.test(body))return result('awaiting_auth','The selected job is unavailable. Select another saved job; do not retry sign-in or account creation.');
-        if (/verify your email|verify your account|verification code|account.*need.*verification|resend account verification|check your email|activate your account|activation email/.test(body)) return result('needs_email', 'Checking customer Gmail for the employer activation email.', created);
+        if (/verify your email|verify your account|verification code|account.*need.*verification|resend account verification|check your email(?! for updates)|activate your account|activation email/.test(body)) return result('needs_email', 'Checking customer Gmail for the employer activation email.', created);
         if (/captcha|verification code|access denied/.test(body)) return result('awaiting_auth', 'Complete the website verification in Chrome, the bot will check again automatically.');
         if (/account already exists|email.*already.*(registered|in use)|already have an account with this email/.test(body)) return result('account_exists', 'Employer account already exists. Switching to sign-in.');
         if (/wrong email|incorrect password|invalid password|account might be locked|account is locked/.test(body)) {
@@ -32,7 +33,10 @@ export async function employerSigninLoop(page, { email, password, hasEmployerAcc
           const signup = (await pw.count()) > 1;
           if (!signup && created) return result('account_created', 'Account creation finished; continuing with employer sign-in.', true);
           if (signup && (hasEmployerAccount || !allowSignup) && !signupAuthorized) {
-            const login = page.getByRole('link', { name: /^sign in$/i }).filter({ visible: true });
+            const login = page.getByRole('link', { name: /^sign in$/i })
+              .or(page.getByRole('button', { name: /^sign in$/i }))
+              .filter({ visible: true })
+              .and(page.locator(':not([data-automation-id="click_filter"], [data-automation-id="utilityButtonSignIn"])'));
             if (await login.count() === 1) { await login.click({ timeout: 3000 }); await page.waitForTimeout(800); if(singleStep)return result('awaiting_auth','Opened the existing employer sign-in route.'); continue; }
             return result('awaiting_auth', 'Account already saved for this employer. Open its sign-in page; another account will not be created.');
           }
@@ -53,7 +57,16 @@ export async function employerSigninLoop(page, { email, password, hasEmployerAcc
             if (await confirmation.count() === 1) await confirmation.check({ timeout: 3000 });
             if (await page.locator('input[type="checkbox"]:visible:not(:checked)').count()) return result('awaiting_auth', 'Another account agreement needs review in Chrome; checking the account confirmation did not accept other terms.', true);
           }
-          const action = page.getByRole('button', { name: signup ? /^create account$|^sign up$/i : /^sign in$|^log in$/i });
+          let action = page.getByRole('button', { name: signup ? /^create account$|^sign up$/i : /^sign in$|^log in$/i }).filter({ visible: true });
+          if (!signup) {
+            const submit = page.locator('button[type="submit"][data-automation-id="signInSubmitButton"]:visible');
+            if (await submit.count() === 1) {
+              const control = submit.locator('..').getByRole('button', { name: /^sign in$/i }).filter({ visible: true });
+              action = await control.count() === 1 ? control : submit;
+            } else {
+              action = action.and(page.locator(':not([data-automation-id="click_filter"], [data-automation-id="utilityButtonSignIn"])'));
+            }
+          }
           if (await action.count() !== 1) return result('awaiting_auth', 'Review the sign-in form in Chrome and finish it manually, the bot will check again automatically.', signup);
           if (signup && !signupAuthorized) return result('ready_signup', 'Saving employer credentials before creating the account.', true);
           attempted = true;
@@ -71,7 +84,7 @@ export async function employerSigninLoop(page, { email, password, hasEmployerAcc
           const routes={open_application:/^apply$|^apply now$/i,apply_manually:/^apply manually$/i,email:/^sign in with email$|^continue with email$/i,google:/^sign in with google$|^continue with google$/i,open_signin:/^sign in$|^log in$/i};
           const name=routes[preferredAction];
           if(!name)return result('awaiting_auth','The selected account operation is not available.');
-          const target=page.getByRole('button',{name}).or(page.getByRole('link',{name})).filter({visible:true});
+          const target=page.getByRole('button',{name}).or(page.getByRole('link',{name})).filter({visible:true}).and(page.locator(':not([data-automation-id="click_filter"])'));
           if(await target.count()!==1)return result('awaiting_auth','The selected account control changed; inspect it again.');
           await target.click({timeout:3000});await page.waitForTimeout(600);
           return result('awaiting_auth',preferredAction==='google'?'Opened Google sign-in automatically. Complete customer account selection or any security verification; the monitor will follow the result.':'Opened the selected employer account route.');

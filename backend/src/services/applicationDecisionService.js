@@ -14,7 +14,7 @@ export function makeDecisionCandidate(action,label,details={}){
  const id=createHash('sha256').update(JSON.stringify([action,label,details.target,details.answer,details.strategy])).digest('hex').slice(0,20);
  return {id,action,label,...details};
 }
-export function decisionResponseFormat(candidates){const properties=Object.fromEntries(['observation','intended_result','reason','answer_source','success_check','failure_alternative'].map(key=>[key,{type:'string'}]));properties.candidate_id={type:'string',enum:candidates.map(item=>item.id)};return {type:'json_schema',json_schema:{name:'application_decision',strict:true,schema:{type:'object',properties,required:Object.keys(properties),additionalProperties:false}}};}
+export function decisionResponseFormat(candidates){const properties=Object.fromEntries(['observation','intended_result','reason','answer_source','success_check','failure_alternative'].map(key=>[key,{type:'string'}]));properties.candidate_id=candidates.length<=8?{type:'string',enum:candidates.map(item=>item.id)}:{type:'string'};return {type:'json_schema',json_schema:{name:'application_decision',strict:true,schema:{type:'object',properties,required:Object.keys(properties),additionalProperties:false}}};}
 export function validateDecision(text,candidates){
  let raw;try{raw=JSON.parse(String(text).replace(/^```(?:json)?\s*|\s*```$/g,''));}catch{throw new Error('The decision model returned invalid JSON');}
  if(!raw || typeof raw!=='object' || Array.isArray(raw))throw new Error('Decision must be a JSON object');

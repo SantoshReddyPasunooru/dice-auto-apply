@@ -48,7 +48,7 @@ function parseJobTitles(value) {
 
 export function normalizeCareerSearchFilters(body = {}) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) throw invalid('Provide a search filter object.');
-  const allowed = ['keyword', ...Object.keys(textFields), ...Object.keys(booleanFields), 'maxItems', 'sources'];
+  const allowed = ['keyword', ...Object.keys(textFields), ...Object.keys(booleanFields), 'maxItems', 'sources', 'companies'];
   for (const key of Object.keys(body)) {
     if (!allowed.includes(key)) throw invalid('An unsupported search filter was supplied.');
   }
@@ -78,6 +78,15 @@ export function normalizeCareerSearchFilters(body = {}) {
     throw invalid('Use valid ATS source IDs.');
   }
   filters.sources = [...new Set(sources)].sort();
+  // Separate from `sources` (ATS platform IDs like "greenhouse"/"lever") -- the actor's
+  // sources filter silently matches nothing for an employer name, so a company like
+  // "amazon" or "google" has to go through its own companies_include input instead.
+  const companies = Object.hasOwn(body, 'companies') ? body.companies : [];
+  if (!Array.isArray(companies) || companies.length > 20 || companies.some((company) =>
+    typeof company !== 'string' || !company.trim() || company.length > 100)) {
+    throw invalid('Use valid company names.');
+  }
+  filters.companies = [...new Set(companies.map((company) => company.trim()))].sort();
   return filters;
 }
 
@@ -89,6 +98,7 @@ function actorInput(filters) {
     ...(queries.length && { queries, search_description: false }),
     ...(location && { locations: [location] }),
     ...(filters.sources.length && { sources: filters.sources }),
+    ...(filters.companies.length && { companies_include: filters.companies }),
     ...(filters.jobType && { employment_types: [filters.jobType] }),
     ...(filters.experienceLevel && { experience_levels: [filters.experienceLevel] }),
     ...(filters.datePosted && { posted_after: recency[filters.datePosted] }),
@@ -215,9 +225,11 @@ export function createCareerSiteSearch({
       catch { throw new Error('The job provider returned an unreadable response.'); }
     }
 
-    try {
+    // One actor run: start it, poll until it finishes, fetch its dataset. Returns the raw
+    // (not yet normalized/deduped) items.
+    async function runOnce(input, limit) {
       const start = await request(`actors/${ACTOR}/runs?timeout=120`, {
-        method: 'POST', body: JSON.stringify(actorInput(search.filters)),
+        method: 'POST', body: JSON.stringify(input),
       });
       let run = start?.data;
       if (typeof run?.id !== 'string' || !run.id) throw new Error('The job provider did not return a run ID.');
@@ -232,11 +244,37 @@ export function createCareerSiteSearch({
       if (run?.status !== 'SUCCEEDED' || typeof run.defaultDatasetId !== 'string' || !run.defaultDatasetId) {
         throw new Error('The job provider did not finish the search.');
       }
-      const limit = search.filters.maxItems;
       const dataset = await request(`datasets/${encodeURIComponent(run.defaultDatasetId)}/items?limit=${limit}&clean=true`);
       if (!Array.isArray(dataset)) throw new Error('The job provider returned an invalid dataset.');
+      return dataset.slice(0, limit);
+    }
+
+    try {
+      const limit = search.filters.maxItems;
+      let dataset;
+      // Confirmed live: the provider's own "sources" and "companies_include" filters
+      // combine as AND within one run, not OR -- "workday/greenhouse/ashby/lever" sources
+      // plus "amazon/google/meta/microsoft" companies in a SINGLE request came back with
+      // almost nothing, because those mega-employers essentially never post through those
+      // specific ATS platforms, and a single combined request can only ever ask for their
+      // intersection. An admin wanting jobs from either group (these platforms, OR these
+      // companies) has no way to express that to the provider in one call -- so when both
+      // filters are set, this runs two separate searches (sources-only, companies-only)
+      // in parallel and merges their raw results before the existing dedup/sort pass below,
+      // instead of asking the provider for an AND it was never going to satisfy.
+      if (search.filters.sources.length && search.filters.companies.length) {
+        const bySources = { ...search.filters, companies: [] };
+        const byCompanies = { ...search.filters, sources: [] };
+        const [sourceRows, companyRows] = await Promise.all([
+          runOnce(actorInput(bySources), limit),
+          runOnce(actorInput(byCompanies), limit),
+        ]);
+        dataset = [...sourceRows, ...companyRows];
+      } else {
+        dataset = await runOnce(actorInput(search.filters), limit);
+      }
       let rows;
-      try { rows = normalizeResults(dataset.slice(0, limit), search.filters, getSavedJobs()); }
+      try { rows = normalizeResults(dataset, search.filters, getSavedJobs()); }
       catch { throw new Error('Could not prepare the job search results.'); }
       Object.assign(search.view, {
         status: 'completed', jobs: rows, resultCount: rows.length, partial: rows.length < limit,

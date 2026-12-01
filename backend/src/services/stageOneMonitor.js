@@ -18,6 +18,7 @@ import { config } from '../config/index.js';
 import { getDb } from '../db/database.js';
 import { chatOllama } from './ollamaChat.js';
 export const MONITOR_STEPS = ['job', 'application', 'signin', 'signup', 'email_verification', 'security_check', 'google_signin', 'signed_in', 'job_unavailable', 'error', 'unknown'];
+export const WORKDAY_SECURITY_PAUSE = 'Workday security check paused this job. If Chrome offers a verification step, complete it in the employer tab. If it shows only a Support ID, contact the employer’s careers support.';
 export function parseMonitorAnalysis(text) {
   const value = JSON.parse(String(text).replace(/^```(?:json)?\s*|\s*```$/g, ''));
   if (!MONITOR_STEPS.includes(value.step)) throw new Error('Unrecognized screenshot analysis');
@@ -33,6 +34,7 @@ export function reconcileMonitorStep(visionStep, evidence = {}) {
   if (evidence.googleSignin && !evidence.passwords) return 'signin';
   if (evidence.passwords > 1) return 'signup';
   if (evidence.passwords === 1) return 'signin';
+  if (evidence.entryActions?.includes('apply_manually')) return 'job';
   if (evidence.navigationActions?.length) return 'application';
   // Pixels alone cannot certify customer identity or authentication.
   if (visionStep === 'signed_in') return 'unknown';
@@ -72,6 +74,7 @@ export function monitorStatus(id) {
 export async function captureStageOneMonitor({ run, runCli, chat = chatOllama, allowSignupFallback = false, allowRecovery = false, captureOnly = false }) {
   let evidence = {};
   let captured = false;
+  let pageKey;
   let confirmed = false;
   let proofSaved = false;
   let host = '';
@@ -124,8 +127,8 @@ export async function captureStageOneMonitor({ run, runCli, chat = chatOllama, a
         })(),
         emailSignin: await page.getByRole('button', { name: /^sign in with email$|^continue with email$/i }).or(page.getByRole('link', { name: /^sign in with email$|^continue with email$/i })).filter({ visible: true }).count() === 1,
         credentialError: /wrong email|incorrect password|invalid password|account might be locked|account is locked/.test(text),
-        verification: /verify your account|verify your email|check your email|resend account verification|verification code/.test(text),
-        challenge: /captcha|access denied|security challenge/.test(text),
+        verification: /verify your account|verify your email|check your email(?! for updates)|resend account verification|verification code/.test(text),
+        challenge: /^\\s*security check\\b|captcha|access denied|security challenge/.test(text),
         googleSignin: await page.getByRole('button', { name: /^sign in with google$|^continue with google$/i }).or(page.getByRole('link', { name: /^sign in with google$|^continue with google$/i })).filter({ visible: true }).count() === 1,
         passwords: await page.locator('input[type="password"]:visible').count()
       } };
@@ -137,16 +140,19 @@ export async function captureStageOneMonitor({ run, runCli, chat = chatOllama, a
     fs.writeFileSync(file + '.tmp', Buffer.from(payload.image, 'base64'), { mode: 0o600 });
     fs.renameSync(file + '.tmp', file);
     observePageKey(run.id,payload.pageKey);
+    pageKey = payload.pageKey;
     if(payload.pageKey)db().prepare('INSERT INTO application_capture_revisions VALUES (?,CURRENT_TIMESTAMP,?) ON CONFLICT(run_id) DO UPDATE SET captured_at=CURRENT_TIMESTAMP,page_key=excluded.page_key').run(run.id,payload.pageKey);
     evidence = payload.evidence || {};
     captured = true;
     host = payload.host || '';
-    actions = payload.evidence?.provider === 'google' ? (payload.evidence.googleContinue ? ['google_continue'] : []) : [...(payload.evidence?.googleSignin && !payload.evidence.passwords ? ['google'] : []), ...(payload.evidence?.emailSignin ? ['email'] : []), ...(payload.evidence?.verification ? ['gmail'] : []), ...(payload.evidence?.entryActions || []).filter(id=>!['autofill_resume','use_last_application','apply_linkedin'].includes(id)), ...(payload.evidence?.navigationActions || []), ...(payload.evidence?.navigationActions?.length ? ['fill_profile'] : []), 'recheck'];
+    const navigation = evidence.entryActions?.includes('apply_manually') ? [] : evidence.navigationActions || [];
+    actions = evidence.provider === 'google' ? (evidence.googleContinue ? ['google_continue'] : []) : [...(evidence.googleSignin && !evidence.passwords ? ['google'] : []), ...(evidence.emailSignin ? ['email'] : []), ...(evidence.verification ? ['gmail'] : []), ...(evidence.entryActions || []).filter(id=>!['autofill_resume','use_last_application','apply_linkedin'].includes(id)), ...navigation, ...(navigation.length ? ['fill_profile'] : []), 'recheck'];
     if (evidence.jobUnavailable) actions=[];
     if (pendingQuestions(run.id).length) actions = actions.filter((id) => !['save_continue','next_page'].includes(id));
     const hash = createHash('sha256').update(payload.image + JSON.stringify(payload.evidence)).digest('hex');
     const previous = recentAnalyses.get(run.id);
     step = reconcileMonitorStep('unknown', payload.evidence);
+    if (step === 'security_check') actions = [];
     confirmed = payload.confirmed === true && canCaptureSubmissionProof(run) && host === new URL(run.job_url).hostname;
     // Second, independent check against the actual screenshot -- the text check above can
     // be fooled by confirmation-sounding boilerplate present regardless of form progress
@@ -175,6 +181,7 @@ export async function captureStageOneMonitor({ run, runCli, chat = chatOllama, a
   if (captureOnly && captured) message = `Live screenshot: ${step.replaceAll('_', ' ')}. Image analysis updates separately.`;
   if (step === 'job_unavailable') message = 'The selected job is unavailable or its link is invalid. Select another saved job; account and profile data are preserved.';
   if (step === 'google_signin') message = 'Live Google sign-in screen. Choose the customer account and review consent/security requests in Chrome; employer actions are paused.';
+  if (step === 'security_check') message = WORKDAY_SECURITY_PAUSE;
   if (step === 'error') message = 'Employer rejected the email/password or the account may be locked. Update employer credentials; automatic password attempts stopped.';
   if (step === 'error' && allowSignupFallback) message = 'Sign-in rejected. A one-time Create Account fallback is permitted because no creation attempt is recorded; the workflow will inspect that route.';
   if (confirmed) {
@@ -184,7 +191,7 @@ export async function captureStageOneMonitor({ run, runCli, chat = chatOllama, a
   }
   db().prepare('INSERT INTO stage_one_capture_state(run_id,attempted_at,capture_ok,host,actions) VALUES (?,CURRENT_TIMESTAMP,?,?,?) ON CONFLICT(run_id) DO UPDATE SET attempted_at=CURRENT_TIMESTAMP,capture_ok=excluded.capture_ok,host=excluded.host,actions=excluded.actions').run(run.id, captured ? 1 : 0, host, JSON.stringify(actions));
   db().prepare('INSERT INTO stage_one_monitor(run_id,captured_at,step,message) VALUES (?,CASE WHEN ? THEN CURRENT_TIMESTAMP ELSE NULL END,?,?) ON CONFLICT(run_id) DO UPDATE SET captured_at=CASE WHEN ? THEN CURRENT_TIMESTAMP ELSE stage_one_monitor.captured_at END,step=excluded.step,message=excluded.message').run(run.id, captured ? 1 : 0, step, message, captured ? 1 : 0);
-  return { step, message, captured, evidence, capturedAt: monitorStatus(run.id)?.captured_at, allowSignupFallback: step === 'error' && allowSignupFallback };
+  return { step, message, captured, evidence, pageKey, capturedAt: monitorStatus(run.id)?.captured_at, allowSignupFallback: step === 'error' && allowSignupFallback };
 }
 
 export async function analyzeCapturedFrame(run, frame, chat = chatOllama) {

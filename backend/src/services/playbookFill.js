@@ -1,6 +1,7 @@
 import {beginTiming} from './applicationPerformance.js';
 import { withBrowserSync } from './browserOwnership.js';
 import fs from 'node:fs';
+import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { config } from '../config/index.js';
 import { remainingRequired, valuesByLabel } from './formQuestions.js';
@@ -57,6 +58,19 @@ export function probeSubmit({ session, run = runCli }) {
   const submit = findControl(tree, 'Submit application', 'button')
     || findControl(tree, 'Submit', 'button');
   if (submit) {
+    // Confirmed live (Hearst/Greenhouse): a real application got submitted for real by
+    // this "safe" probe click, meaning the only guard here used to be
+    // preventDefault() on the DOM 'submit' event -- which does nothing on a modern
+    // React-driven job board whose Submit button's onClick calls fetch()/XHR directly,
+    // with no native <form> submission ever happening for that listener to catch. The
+    // one thing every one of these mechanisms has in common, regardless of which the
+    // site actually uses underneath, is a real HTTP request leaving the page -- so this
+    // now blocks that directly, at the network layer, for the life of the click. Client-
+    // side validation (red error text, [invalid] attributes, HTML5 required markers) is
+    // the whole reason this click happens at all, and that renders before any request is
+    // even attempted on every site seen so far, so blocking the request doesn't lose it.
+    // Both guards stay installed together (belt and suspenders): neither one alone has
+    // proven sufficient on every ATS.
     run(withSession(session, ['eval', `() => {
       window.companyApplySubmitProbe?.abort();
       window.companyApplySubmitProbe = new AbortController();
@@ -64,10 +78,38 @@ export function probeSubmit({ session, run = runCli }) {
         capture: true, signal: window.companyApplySubmitProbe.signal,
       });
     }`]));
+    run(withSession(session, ['run-code', `async page => {
+      await page.unroute('**/*').catch(() => {});
+      await page.route('**/*', (route) => {
+        const method = route.request().method();
+        if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') { route.continue(); return; }
+        // Confirmed live (Ashby): reCAPTCHA's own client-side verification call is a
+        // non-GET request too, fired around the same moment as a Submit click -- blocking
+        // it the same as a real submission surfaces a native "Cannot contact reCAPTCHA.
+        // Check your connection and try again." alert on the page, which has nothing to
+        // do with the application endpoint this guard exists to protect. These hosts are
+        // a third-party verification service, never the site's own submission target, so
+        // letting them through can't reopen the hole this guard closes.
+        if (/(^|\\.)google\\.com$|(^|\\.)gstatic\\.com$|(^|\\.)recaptcha\\.net$/i.test(new URL(route.request().url()).hostname)) { route.continue(); return; }
+        route.abort('failed');
+      });
+    }`]));
     try {
       run(withSession(session, ['click', submit.ref]));
     } finally {
-      run(withSession(session, ['eval', '() => window.companyApplySubmitProbe?.abort()']));
+      // Single call, not two -- each run() independently competes for the per-session
+      // lock against the background screenshot poller, which ticks every ~10s for the
+      // run's whole life including the human's CAPTCHA-solve window. Splitting the abort
+      // and the unroute across two separate lock acquisitions meant that when the FIRST
+      // call lost that race and threw BROWSER_BUSY, the second one -- the only thing that
+      // actually removes the network block -- never ran. Confirmed live: the block then
+      // stayed on the page indefinitely and silently ate the real Submit click once the
+      // admin solved the captcha, reproducing Lever's own "There was an error verifying
+      // your application" banner on a genuine final submission.
+      run(withSession(session, ['run-code', `async page => {
+        await page.evaluate(() => window.companyApplySubmitProbe?.abort()).catch(() => {});
+        await page.unroute('**/*').catch(() => {});
+      }`]));
     }
   }
   const snapshot = readSnapshot(run, session);
@@ -113,6 +155,23 @@ export function fillFromPlaybook({ session, playbook, run = runCli, tree: preTre
     if (answer.attach) {
       const attach = findAttachButton(tree);
       if (!attach) { skipped.push(`${answer.label}(no-attach-btn)`); continue; }
+      // Confirmed live (Jobgether, on Lever): re-clicking an attach button that already
+      // succeeded -- its own accessible name updates to include the uploaded file's name
+      // plus "Success!" once Lever confirms it -- can open a SECOND, unrelated "replace
+      // this file" chooser instead of a no-op, and that second chooser not getting the
+      // same careful handling the first one's click gets (see the pendingUploads loop
+      // below) is exactly what left a stuck, unresolved file-chooser modal dangling on the
+      // page afterward -- confirmed live, it then blocked every later command with
+      // "does not handle the modal state" even on an otherwise-healthy tab. The matched
+      // button's name already carries proof of a prior success baked right into Lever's
+      // own markup (the uploaded file's own name), so check for it and skip re-clicking --
+      // the same "already correct, don't touch it again" treatment every other field type
+      // already gets below.
+      const attachedFile = path.basename(String(answer.value || '')).toLowerCase();
+      if (attachedFile && attach.name.toLowerCase().includes(attachedFile)) {
+        skipped.push(`${answer.label}(already-attached)`);
+        continue;
+      }
       jobs.push({ label: answer.label, value: answer.value, kind: 'attach', role: attach.role, name: attach.name });
       continue;
     }
@@ -185,7 +244,24 @@ export function fillFromPlaybook({ session, playbook, run = runCli, tree: preTre
     // Some ATS sites show a brief "processing your resume" placeholder while they parse
     // the file server-side (confirmed live: the form briefly shrinks to near-nothing)
     // before restoring the real form -- wait for real controls to actually be back.
-    waitForForm(run, session);
+    let tree = waitForForm(run, session);
+    // Confirmed live (Jobgether, on Lever): the control's own accessible name is this
+    // ATS's only visible proof an upload actually landed -- it echoes the uploaded file's
+    // name back once confirmed -- and that confirmation can lag noticeably behind the
+    // upload call above returning, behind whatever OTHER controls are already on the page
+    // (which is all the waitForForm call above ever checks for, so it was satisfied
+    // immediately by fields this upload never touched at all). A caller deciding whether
+    // this same attach control still needs clicking (see the "already-attached" skip
+    // above) needs to see the real post-upload name, not a stale pre-upload one -- without
+    // this, a second pass landing here before Lever's own confirmation renders repeats the
+    // click on a control that LOOKS like it still needs one, opening a second, unrelated
+    // file-chooser that nothing here is watching for, left stuck on the page afterward.
+    const uploadedFile = path.basename(String(value || '')).toLowerCase();
+    for (let attempt = 0; uploadedFile && attempt < 6; attempt += 1) {
+      if (findAttachButton(tree)?.name?.toLowerCase().includes(uploadedFile)) break;
+      sleep(600);
+      tree = waitForForm(run, session);
+    }
   }
 
   const filled = jobs.filter((job) => !failed.has(job.label)).map((job) => job.label);
@@ -590,7 +666,13 @@ function findControl(tree, label, role) {
 // trailing (resume|file|cv) allowance "upload" already had below. Findings like this are
 // easy to miss precisely because they fail silently: the button looks right on screen,
 // nothing errors, the form just never gets attached.
-const ATTACH_NAME_RE = /^(attach(\s*(a\s*)?(resume|file|cv))?|choose\s*(a\s*)?file(s)?|upload(\s*(a\s*)?(resume|file|cv))?|browse(\s*files?)?|select\s*(a\s*)?file(s)?)(\s+(or|to)\b.*)?$/i;
+// Confirmed live (Jobgether, on Lever): same failure mode again, this time because the
+// button reads "Attach Resume/CV" -- the compound "resume/cv" (or "resume / cv") wasn't
+// one of the single bare words (resume|file|cv) either branch accepted, so the trailing
+// "/cv" left over after matching "resume" broke the match. Reuses the exact
+// (resume(\s*\/?\s*cv)?|cv) shape REQUIRED_FIELD_ATTACH_RE below already uses for this
+// same compound-label problem, so the two patterns don't drift apart on it again.
+const ATTACH_NAME_RE = /^(attach(\s*(a\s*)?(resume(\s*\/?\s*cv)?|file|cv))?|choose\s*(a\s*)?file(s)?|upload(\s*(a\s*)?(resume(\s*\/?\s*cv)?|file|cv))?|browse(\s*files?)?|select\s*(a\s*)?file(s)?)(\s+(or|to)\b.*)?$/i;
 // "Choose a File" often sits right next to "Google Drive"/"Dropbox" links in the same
 // widget (see Greenhouse's classic uploader) -- those trigger a cloud-storage picker
 // this automation can never drive, so they must never be matched even if a future
@@ -608,7 +690,16 @@ const ATTACH_EXCLUDE_RE = /drive|dropbox|box\.com|onedrive|cloud/i;
 // bare "Resume" link elsewhere on the page (e.g. a validation-summary "Missing entry for
 // required field: Resume" item) -- so match on that, not just the word "resume" alone,
 // and check it before the general ATTACH_NAME_RE scan so it always wins over a decoy.
-const REQUIRED_FIELD_ATTACH_RE = /^(resume(\s*\/?\s*cv)?|cv)\s*\*$/i;
+// Confirmed live (Jobgether, on Lever): the field's own button isn't named "Resume/CV *"
+// in isolation -- its accessible name is the field's label PLUS the visible button text
+// concatenated together, "Resume/CV ✱ ATTACH RESUME/CV", so neither the trailing-only "$"
+// anchor nor the ASCII-only "*" matched at all, and the resume silently never attached.
+// Same two fixes already made for formQuestions.js's required-field detection apply here
+// for the same underlying reason: Lever's own marker glyph is "✱" (HEAVY ASTERISK), not
+// "*", and it isn't necessarily the END of the whole name, just the end of the field's own
+// label portion of it -- so this only needs to find the marker right after "resume/cv",
+// not require the string to stop there.
+const REQUIRED_FIELD_ATTACH_RE = /^(resume(\s*\/?\s*cv)?|cv)\s*[*✱]/i;
 
 export function findAttachButton(tree) {
   const candidates = [...String(tree || '').matchAll(/(button|link) "([^"]*)"([^\n]*)\[ref=([^\]]+)\]/g)]

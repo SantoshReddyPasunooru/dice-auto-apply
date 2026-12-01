@@ -11,7 +11,7 @@ process.env.DICE_DB_PATH = path.join(tmpRoot, 'app.db');
 
 const { initDatabase } = await import('../src/db/database.js');
 const { insertRun, updateRun } = await import('../src/models/applyRunModel.js');
-const { captureRunScreenshotNow } = await import('../src/services/applyRunService.js');
+const { captureRunScreenshotNow, captureAllTabScreenshots } = await import('../src/services/applyRunService.js');
 const { saveJobLink } = await import('../src/services/jobLinkService.js');
 const { ensureAdminAccount } = await import('../src/services/authService.js');
 
@@ -42,6 +42,21 @@ test('captureRunScreenshotNow captures a screenshot on demand', async () => {
   const id = makeRun();
   const result = await captureRunScreenshotNow(adminUser, id, mockCli());
   assert.equal(result.captured, true);
+});
+
+// Backstop for a network-blocking route left stuck by a probeSubmit cleanup that lost
+// its lock race (see playbook-fill.test.js): every screenshot tick also clears any
+// leftover route on the run's tab, so a block doesn't survive the whole human
+// review/captcha-solve window and silently eat the eventual real Submit click.
+test('captureRunScreenshotNow also clears any stuck network-blocking route on the tab', async () => {
+  const id = makeRun();
+  const calls = [];
+  const cli = (args) => {
+    calls.push(args);
+    return mockCli()();
+  };
+  await captureRunScreenshotNow(adminUser, id, cli);
+  assert.ok(calls.some((args) => args.some((arg) => arg.includes('page.unroute'))));
 });
 
 test('captureRunScreenshotNow reports confirmed when the page reads as a real submission for this job', async () => {
@@ -81,4 +96,61 @@ test('captureRunScreenshotNow requires admin', async () => {
 
 test('captureRunScreenshotNow 404s on a missing run', async () => {
   await assert.rejects(() => captureRunScreenshotNow(adminUser, 999999, mockCli()), /not found/i);
+});
+
+function makeRunFor(email, status = 'waiting', { host = 'example.com', tabIndex = 0 } = {}) {
+  const job = saveJobLink(adminUser, { url: `https://${host}/jobs/${Math.random()}` });
+  const run = insertRun({ job_url: job.url, email, batch_session: `${email}-session` });
+  updateRun(run.id, { status, tab_index: tabIndex });
+  return run.id;
+}
+
+// "Capture screenshots" on the Dashboard: one click to force-capture every open tab in a
+// customer's shared Chrome window at once, built for Reports -- its evidence pack is only
+// as complete as whichever jobs actually have a saved proof screenshot.
+test('captureAllTabScreenshots captures every open-tab run for this customer in one call', async () => {
+  const email = 'capture-all-a@example.test';
+  makeRunFor(email, 'waiting');
+  makeRunFor(email, 'needs_input');
+  const result = await captureAllTabScreenshots(adminUser, email, mockCli());
+  assert.equal(result.total, 2);
+  assert.equal(result.captured, 2);
+});
+
+test('captureAllTabScreenshots only touches the requested customer\'s own runs', async () => {
+  const email = 'capture-all-b@example.test';
+  const otherEmail = 'capture-all-c@example.test';
+  makeRunFor(email, 'waiting');
+  makeRunFor(otherEmail, 'waiting');
+  makeRunFor(otherEmail, 'needs_input');
+  const result = await captureAllTabScreenshots(adminUser, email, mockCli());
+  assert.equal(result.total, 1, 'should not count another customer\'s runs');
+});
+
+// A run with no batch_session/tab_index has no tab to capture at all (e.g. a queued job
+// that never opened a browser) -- it should be skipped, not attempted and reported as a
+// failure.
+test('captureAllTabScreenshots skips runs with no open browser tab', async () => {
+  const email = 'capture-all-d@example.test';
+  makeRunFor(email, 'waiting');
+  const job = saveJobLink(adminUser, { url: `https://example.com/jobs/${Math.random()}` });
+  insertRun({ job_url: job.url, email, batch_session: null });
+  const result = await captureAllTabScreenshots(adminUser, email, mockCli());
+  assert.equal(result.total, 1);
+});
+
+test('captureAllTabScreenshots reports how many captures confirmed a real submission', async () => {
+  const email = 'capture-all-e@example.test';
+  makeRunFor(email, 'waiting', { host: 'boards.greenhouse.io' });
+  makeRunFor(email, 'needs_input', { host: 'boards.greenhouse.io' });
+  const result = await captureAllTabScreenshots(adminUser, email, mockCli({ host: 'boards.greenhouse.io', confirmed: true }));
+  assert.equal(result.confirmed, 2);
+});
+
+test('captureAllTabScreenshots requires a customer to be specified', async () => {
+  await assert.rejects(() => captureAllTabScreenshots(adminUser, '', mockCli()), /pick a customer/i);
+});
+
+test('captureAllTabScreenshots requires admin', async () => {
+  await assert.rejects(() => captureAllTabScreenshots({ role: 'customer' }, 'capture-all-a@example.test', mockCli()));
 });

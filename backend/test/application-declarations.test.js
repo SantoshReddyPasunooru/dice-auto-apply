@@ -20,3 +20,18 @@ test('cosmetic heading changes cannot restart the same paused form forever; chan
 test('saved employer declarations match paraphrases without leaking to a different employer',async()=>{
  const {saveScopedAnswer,scopedAnswer}=await import('../src/services/scopedApplicationAnswers.js');const run={job_url:'https://capitalone.test/job/1'};saveScopedAnswer(77,run,'Are you under an agreement or policy with an employer that would restrict hiring?','No');assert.equal(scopedAnswer(77,{job_url:'https://capitalone.test/job/2'},'Do you have an agreement or policy with your employer which would prohibit accepting this role?'),'No');assert.equal(scopedAnswer(77,{job_url:'https://other.test/job/2'},'Do you have an agreement or policy with your employer which would prohibit accepting this role?'),undefined);
 });
+test('confirmed Workday prior employment default is customer-specific and excludes skills questions', async () => {
+  const { upsertAnswer } = await import('../src/models/applicationAnswerModel.js');
+  const { scopedAnswer, WORKDAY_PRIOR_EMPLOYMENT_DEFAULT } = await import('../src/services/scopedApplicationAnswers.js');
+  const { saveProfile } = await import('../src/services/profileService.js');
+  const first = { job_url: 'https://pillsburylaw.wd5.myworkdayjobs.com/External/job/1', company: 'Pillsbury' };
+  const second = { job_url: 'https://icf.wd5.myworkdayjobs.com/External/job/2', company: 'ICF' };
+  fs.mkdirSync(path.join(process.env.DICE_PROJECT_ROOT, 'data'), { recursive: true });
+  const { id } = saveProfile('prior-employment@example.test', { name: 'Test Applicant' });
+  const other = saveProfile('other-prior-employment@example.test', { name: 'Other Applicant' });
+  upsertAnswer({ profileId: id, label: WORKDAY_PRIOR_EMPLOYMENT_DEFAULT, value: 'No' });
+  assert.equal(scopedAnswer(id, first, 'Were you previously employed by Pillsbury?'), 'No');
+  assert.equal(scopedAnswer(id, second, 'Have you ever worked for ICF?'), 'No');
+  assert.equal(scopedAnswer(id, first, 'Have you worked with SAP?'), undefined);
+  assert.equal(scopedAnswer(other.id, first, 'Were you previously employed by Pillsbury?'), undefined);
+});

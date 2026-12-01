@@ -84,4 +84,5 @@ export const api = {
   workflowScreenshotUrl: (company, threadId) => withAuth(
     `/api/companies/${encodeURIComponent(company)}/workflow/screenshot?thread=${encodeURIComponent(threadId)}`,
   ),
+  reportScreenshotUrl: (runId) => withAuth(`/api/reports/runs/${encodeURIComponent(runId)}/screenshot`),
 };

@@ -5,6 +5,7 @@ import { checkNeedsInputProgress } from './applyRunService.js';
 let stopping = false;
 process.on('disconnect', () => { stopping = true; process.exit(0); });
 process.on('SIGTERM', () => { stopping = true; process.exit(0); });
+process.on('error', () => { stopping = true; });
 process.once('message', async ({ id }) => {
   while (!stopping) {
     const started = Date.now();

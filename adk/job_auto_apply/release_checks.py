@@ -3,7 +3,7 @@
 from pathlib import Path
 from typing import Dict
 
-from .persistence_migration import snapshot_sqlite, write_snapshot
+from .persistence_migration import restore_snapshot, snapshot_sqlite, write_snapshot
 
 
 def dry_run_plan(source_db, destination):
@@ -27,3 +27,8 @@ def create_backup(source_db, destination):
     snapshot = snapshot_sqlite(source_db)
     write_snapshot(snapshot, destination)
     return {"destination": str(destination), "table_counts": {name: len(rows) for name, rows in snapshot["tables"].items()}}
+
+
+def restore_backup(snapshot, schema_source, destination):
+    """Restore and count a redacted snapshot in a new disposable database."""
+    return restore_snapshot(snapshot, schema_source, destination)
